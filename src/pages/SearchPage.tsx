@@ -15,6 +15,7 @@ import {
   TvIcon,
   AnimeIcon
 } from '../components/MiyoroIcons';
+import { useTitleHoverPreview } from '../components/TitleHoverPreview';
 
 type ActiveFilter = 'movies' | 'series' | 'anime' | '';
 
@@ -478,45 +479,75 @@ export default function SearchPage() {
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-4 sm:gap-5">
             {activeList.map((item, index) => {
-              const { posterUrl, backupUrl, title, rating } = getCardDetails(item);
-
+              const details = getCardDetails(item);
               return (
-                <div
+                <SearchPosterCard
                   key={(item.id || item.mal_id || index) + '-' + index}
+                  item={item}
+                  index={index}
+                  details={details}
                   onClick={() => handleCardClick(item)}
-                  className="relative z-10 flex-shrink-0 cursor-pointer flex flex-col group transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] hover:z-50 hover:scale-105"
-                >
-                  {/* Portrait Poster Container with Homepage Poster Hover Animation & Glow */}
-                  <div className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/20 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.8),0_0_25px_rgba(255,255,255,0.15)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 aspect-[2/3] w-full">
-                    <img
-                      src={posterUrl}
-                      alt={title}
-                      loading={index < 7 ? 'eager' : 'lazy'}
-                      decoding="async"
-                      className="w-full h-full object-cover transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] group-hover:scale-105 group-hover:brightness-105"
-                      onError={(e) => {
-                        if (backupUrl && (e.currentTarget as HTMLImageElement).src !== backupUrl) {
-                          (e.currentTarget as HTMLImageElement).src = backupUrl;
-                        }
-                      }}
-                    />
-                    <RatingRing value={rating} corner="top-right" className="z-30" />
-                  </div>
-
-                  {/* Clean Title Only underneath poster */}
-                  <div className="pt-2.5 px-0.5">
-                    <h3
-                      className="text-sm font-bold text-white truncate group-hover:text-white transition-colors"
-                      title={title}
-                    >
-                      {title}
-                    </h3>
-                  </div>
-                </div>
+                />
               );
             })}
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+function SearchPosterCard({
+  item,
+  index,
+  details,
+  onClick,
+}: {
+  item: any;
+  index: number;
+  details: { posterUrl: string; backupUrl?: string; title: string; rating: number | null };
+  onClick: () => void;
+}) {
+  const frameRef = useRef<HTMLDivElement>(null);
+  const hoverPreview = useTitleHoverPreview(item, frameRef);
+  const { posterUrl, backupUrl, title, rating } = details;
+
+  return (
+    <div
+      onMouseEnter={hoverPreview.onMouseEnter}
+      onMouseLeave={hoverPreview.onMouseLeave}
+      onMouseDown={hoverPreview.onMouseDown}
+      onClick={onClick}
+      className="relative z-10 flex-shrink-0 cursor-pointer flex flex-col group transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] hover:z-50 hover:scale-105"
+    >
+      {/* Portrait Poster Container with Homepage Poster Hover Animation & Glow */}
+      <div
+        ref={frameRef}
+        className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/20 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.8),0_0_25px_rgba(255,255,255,0.15)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 aspect-[2/3] w-full"
+      >
+        <img
+          src={posterUrl}
+          alt={title}
+          loading={index < 7 ? 'eager' : 'lazy'}
+          decoding="async"
+          className="w-full h-full object-cover transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] group-hover:scale-105 group-hover:brightness-105"
+          onError={(e) => {
+            if (backupUrl && (e.currentTarget as HTMLImageElement).src !== backupUrl) {
+              (e.currentTarget as HTMLImageElement).src = backupUrl;
+            }
+          }}
+        />
+        <RatingRing value={rating} corner="top-right" className="z-30" />
+      </div>
+
+      {/* Clean Title Only underneath poster */}
+      <div className="pt-2.5 px-0.5">
+        <h3
+          className="text-sm font-bold text-white truncate group-hover:text-white transition-colors"
+          title={title}
+        >
+          {title}
+        </h3>
       </div>
     </div>
   );

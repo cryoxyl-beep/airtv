@@ -8,6 +8,7 @@ import { LoadingButton } from '../components/MiyoroSpinner';
 import { MoviesIcon, TvIcon } from '../components/MiyoroIcons';
 import { ChevronDown } from 'lucide-react';
 import { logos } from '../assets/logos';
+import { useTitleHoverPreview } from '../components/TitleHoverPreview';
 
 const platforms = {
   'netflix': { id: 8, name: 'Netflix', logo: logos.netflix, accentRgb: '229, 9, 20' },
@@ -268,7 +269,11 @@ export default function BrowsePage() {
             <>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-4 sm:gap-5">
                 {displayedItems.map((item, index) => (
-                  <GridCard key={`${item.media_type || activeTab}-${item.id}`} item={item} index={index} />
+                  <GridCard
+                    key={`${item.media_type || activeTab}-${item.id}`}
+                    item={item.media_type ? item : { ...item, media_type: activeTab }}
+                    index={index}
+                  />
                 ))}
               </div>
 
@@ -302,6 +307,8 @@ export default function BrowsePage() {
 function GridCard({ item, index }: { item: any; index: number }) {
   const navigate = useNavigate();
   const [imgFailed, setImgFailed] = useState(false);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const hoverPreview = useTitleHoverPreview(item, frameRef);
 
   const posterUrl = item.poster_path
     ? item.poster_path.startsWith('http')
@@ -329,6 +336,9 @@ function GridCard({ item, index }: { item: any; index: number }) {
 
   return (
     <div
+      onMouseEnter={hoverPreview.onMouseEnter}
+      onMouseLeave={hoverPreview.onMouseLeave}
+      onMouseDown={hoverPreview.onMouseDown}
       onClick={() => {
         if (item.source === 'anilist') {
           navigate(`/anime/${item.id}`, { state: { item } });
@@ -344,7 +354,10 @@ function GridCard({ item, index }: { item: any; index: number }) {
       className="relative z-10 flex-shrink-0 cursor-pointer flex flex-col group transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] hover:z-50 hover:scale-105"
     >
       {/* Portrait Poster Container with Homepage/Search Hover Animation & Glow */}
-      <div className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/20 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.8),0_0_25px_rgba(255,255,255,0.15)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 aspect-[2/3] w-full">
+      <div
+        ref={frameRef}
+        className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/20 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.8),0_0_25px_rgba(255,255,255,0.15)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 aspect-[2/3] w-full"
+      >
         {!imgFailed && posterUrl ? (
           <img
             src={posterUrl}

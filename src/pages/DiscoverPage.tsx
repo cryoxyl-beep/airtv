@@ -29,6 +29,7 @@ import RatingRing from '../components/MiyoroRatingRing';
 import EmptyState from '../components/MiyoroEmptyStates';
 import { LoadingButton } from '../components/MiyoroSpinner';
 import { DiscoverIcon, MoviesIcon, TvIcon } from '../components/MiyoroIcons';
+import { useTitleHoverPreview } from '../components/TitleHoverPreview';
 
 type TimeWindow = 'week' | 'day';
 type MediaFilter = 'all' | 'movie' | 'tv';
@@ -167,6 +168,8 @@ const FilmographyPosterCard = React.memo(function FilmographyPosterCard({
 }) {
   const navigate = useNavigate();
   const [imgFailed, setImgFailed] = useState(false);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const hoverPreview = useTitleHoverPreview(credit, frameRef, { onNavigate });
 
   const posterUrl = credit.poster_path
     ? credit.poster_path.startsWith('http')
@@ -184,7 +187,8 @@ const FilmographyPosterCard = React.memo(function FilmographyPosterCard({
   const rating = credit.vote_average && credit.vote_average > 0 ? Number(credit.vote_average) : null;
   const isTV = credit.media_type === 'tv';
 
-  const handleMouseEnter = () => {
+  const handleMouseEnter = (e: React.MouseEvent) => {
+    hoverPreview.onMouseEnter(e);
     fetchDetails(credit.id, isTV ? 'tv' : 'movie').catch(() => {});
   };
 
@@ -200,13 +204,18 @@ const FilmographyPosterCard = React.memo(function FilmographyPosterCard({
   return (
     <div
       onMouseEnter={handleMouseEnter}
+      onMouseLeave={hoverPreview.onMouseLeave}
+      onMouseDown={hoverPreview.onMouseDown}
       onClick={handleClick}
       className={`relative z-10 flex-shrink-0 cursor-pointer flex flex-col group transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] hover:z-50 hover:scale-105 ${
         isGrid ? 'w-full' : 'w-[148px] sm:w-[168px] md:w-[184px] lg:w-[196px]'
       }`}
     >
       {/* Portrait Poster Container matching Miyoro's signature card styling */}
-      <div className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/25 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.85),0_0_25px_rgba(255,255,255,0.16)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 aspect-[2/3] w-full">
+      <div
+        ref={frameRef}
+        className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/25 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.85),0_0_25px_rgba(255,255,255,0.16)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 aspect-[2/3] w-full"
+      >
         {!imgFailed && posterUrl ? (
           <img
             src={posterUrl}

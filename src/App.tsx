@@ -11,6 +11,7 @@ import MySpace from './pages/MySpace';
 import NotFound from './components/MiyoroNotFound';
 import { useScrollRestoration } from './hooks/useScrollRestoration';
 import Sidebar from './components/Sidebar';
+import { TitleHoverPreviewPortal } from './components/TitleHoverPreview';
 import { AuthProvider } from './contexts/AuthContext';
 
 function GlobalShortcuts() {
@@ -84,6 +85,7 @@ function AppLayout({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen bg-black text-white flex flex-col relative overflow-x-hidden">
       <Sidebar hiddenBySplash={isSplashActive} />
+      <TitleHoverPreviewPortal />
       <div
         className={`flex-1 min-w-0 ${
           !isImmersive

@@ -1,10 +1,19 @@
 import React, { useRef, useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
-import { IMAGE_BASE_URL_W500, resolveLogo, getCachedLogo, fetchDetails } from '../api/tmdb';
+import {
+  IMAGE_BASE_URL_W500,
+  resolveLogo,
+  getCachedLogo,
+  getCachedOrganicBackdrop,
+  resolveOrganicBackdrop,
+  markOrganicBackdropFailed,
+  fetchDetails,
+} from '../api/tmdb';
 import { buildAnimeEpisodeList } from '../api/animeResolver';
 import { dedupeItems } from '../utils/dedupe';
 import RatingRing from './MiyoroRatingRing';
+import { useTitleHoverPreview } from './TitleHoverPreview';
 
 interface RowProps {
   title: string;
@@ -50,16 +59,21 @@ const unobserveElement = (element: Element) => {
 const rowScrollPositions = new Map<string, number>();
 
 export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; isGridCard?: boolean; hideTitleWithLogo?: boolean }> = React.memo(({ item, isTop10 = false, index, isGridCard = false, hideTitleWithLogo = false }) => {
+  const initialOrganicBackdrop = isTop10 ? null : (getCachedOrganicBackdrop(item) ?? null);
   const initialLogo = isTop10 ? null : getCachedLogo(item);
+  const [organicBackdrop, setOrganicBackdrop] = useState<string | null>(initialOrganicBackdrop);
+  const [organicFailed, setOrganicFailed] = useState(false);
   const [logo, setLogo] = useState<string | null>(initialLogo);
   const [loadingLogo, setLoadingLogo] = useState(!initialLogo && !isTop10);
   const cardRef = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLDivElement>(null);
   const [isVisible, setIsVisible] = useState(index < 6);
   const [isHovered, setIsHovered] = useState(false);
   const navigate = useNavigate();
+  const hoverPreview = useTitleHoverPreview(item, frameRef);
 
   useEffect(() => {
-    if (isTop10 || isVisible || logo) return;
+    if (isTop10 || isVisible) return;
     const el = cardRef.current;
     if (el) {
       observeElement(el, () => {
@@ -71,7 +85,33 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
         unobserveElement(el);
       }
     };
-  }, [isTop10, isVisible, logo]);
+  }, [isTop10, isVisible]);
+
+  useEffect(() => {
+    if (isTop10) return;
+    setOrganicFailed(false);
+    const cachedOrganic = getCachedOrganicBackdrop(item);
+    if (cachedOrganic !== undefined) {
+      setOrganicBackdrop(cachedOrganic);
+      return;
+    }
+
+    if (!isVisible) return;
+
+    let mounted = true;
+    resolveOrganicBackdrop(item)
+      .then((foundBackdrop) => {
+        if (!mounted) return;
+        setOrganicBackdrop(foundBackdrop);
+      })
+      .catch(() => {
+        if (mounted) setOrganicBackdrop(null);
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [item, isVisible, isTop10]);
 
   useEffect(() => {
     if (isTop10) return;
@@ -103,8 +143,9 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
     };
   }, [item, isVisible, isTop10]);
 
-  const handleMouseEnter = () => {
+  const handleMouseEnter = (e: React.MouseEvent) => {
     setIsHovered(true);
+    hoverPreview.onMouseEnter(e);
     // Prefetch full metadata & episodes on hover so clicking is instant
     if (item.source === 'anilist') {
       buildAnimeEpisodeList(
@@ -127,7 +168,12 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
     ? (item.backdrop_path.startsWith('http') ? item.backdrop_path : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`)
     : posterImg;
 
-  const currentImg = isTop10 ? posterImg : backdropImg;
+  const hasActiveOrganicBackdrop = !isTop10 && Boolean(organicBackdrop && !organicFailed);
+  const currentImg = isTop10
+    ? posterImg
+    : hasActiveOrganicBackdrop
+    ? (organicBackdrop as string)
+    : backdropImg;
 
   return (
     <div
@@ -136,7 +182,11 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
         isTop10 ? 'gap-0' : isGridCard ? 'w-full' : 'w-[300px] md:w-[400px] lg:w-[450px]'
       }`}
       onMouseEnter={handleMouseEnter}
-      onMouseLeave={() => setIsHovered(false)}
+      onMouseLeave={() => {
+        setIsHovered(false);
+        hoverPreview.onMouseLeave();
+      }}
+      onMouseDown={hoverPreview.onMouseDown}
       onClick={() => {
         if (item.source === 'anilist') {
           navigate(`/anime/${item.id}`, { state: { item } });
@@ -164,7 +214,10 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
         </div>
       )}
 
-      <div className={`relative rounded-md overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/20 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.8),0_0_25px_rgba(255,255,255,0.15)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 ${isTop10 ? 'w-[130px] sm:w-[155px] md:w-[175px] lg:w-[195px] aspect-[2/3] -ml-3 sm:-ml-4 md:-ml-6' : 'w-full aspect-video'}`}>
+      <div
+        ref={frameRef}
+        className={`relative rounded-md overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/20 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.8),0_0_25px_rgba(255,255,255,0.15)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 ${isTop10 ? 'w-[130px] sm:w-[155px] md:w-[175px] lg:w-[195px] aspect-[2/3] -ml-3 sm:-ml-4 md:-ml-6' : 'w-full aspect-video'}`}
+      >
         <img
           src={currentImg}
           alt={item.title || item.name}
@@ -172,12 +225,19 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
           loading={index < 4 ? "eager" : "lazy"}
           decoding="async"
           draggable={false}
+          onError={() => {
+            if (hasActiveOrganicBackdrop) {
+              markOrganicBackdropFailed(item, organicBackdrop);
+              setOrganicFailed(true);
+              setOrganicBackdrop(null);
+            }
+          }}
         />
 
         <RatingRing value={item.vote_average ?? item.rating ?? (item.averageScore ? item.averageScore / 10 : null)} corner="top-right" className="z-30" />
 
-        {/* Logo Overlay with subtle bottom gradient for readability (omitted on portrait Top 10 posters where artwork has embedded title) */}
-        {!isTop10 && (
+        {/* Fallback HD Clear-Logo Overlay with subtle bottom gradient (shown only when organic landscape backdrop is unavailable or failed to load) */}
+        {!isTop10 && !hasActiveOrganicBackdrop && (
           <div className="absolute inset-x-0 bottom-0 h-full bg-gradient-to-t from-black/90 via-black/20 to-transparent flex flex-col justify-end items-center p-4 pointer-events-none z-20">
             {loadingLogo ? (
               <div className="w-[60%] h-6 bg-white/20 animate-pulse rounded"></div>
