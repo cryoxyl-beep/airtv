@@ -3,7 +3,6 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import {
   HomeIcon,
   SearchIcon,
-  DiscoverIcon,
   TvIcon,
   AnimeIcon,
   MoviesIcon,
@@ -56,13 +55,6 @@ export default function Sidebar({ hiddenBySplash = false }: { hiddenBySplash?: b
       icon: SearchIcon,
       path: '/search',
       isActive: location.pathname === '/search',
-    },
-    {
-      id: 'discover',
-      label: 'Discover',
-      icon: DiscoverIcon,
-      path: '/discover',
-      isActive: location.pathname === '/discover' || location.pathname.startsWith('/discover/'),
     },
     {
       id: 'tv',

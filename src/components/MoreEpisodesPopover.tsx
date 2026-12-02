@@ -105,7 +105,7 @@ export default function MoreEpisodesPopover({
         }
       }
 
-      if (type === 'tv' && seasonListRef.current && activeSeasonRef.current) {
+      if (seasonListRef.current && activeSeasonRef.current) {
         const sContainer = seasonListRef.current;
         const sTarget = activeSeasonRef.current;
         const sContainerRect = sContainer.getBoundingClientRect();
@@ -191,11 +191,11 @@ export default function MoreEpisodesPopover({
 
         {/* Body */}
         <div className="flex-1 flex flex-col md:flex-row min-h-0 overflow-hidden">
-          {/* Left Side: Season Selector (TV Series ONLY — Never shown for Anime) */}
-          {type === 'tv' && validSeasons.length > 0 && (
+          {/* Left Side: Season Selector (TV Series & Anime) */}
+          {validSeasons.length > 0 && (
             <div
               ref={seasonListRef}
-              className="w-full md:w-60 lg:w-64 border-b md:border-b-0 md:border-r border-white/[0.08] bg-[#0c0c0e]/80 overflow-x-auto md:overflow-y-auto shrink-0 p-3 md:p-4 flex md:flex-col gap-1.5 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-white/20 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-track]:bg-transparent"
+              className="w-full md:w-64 lg:w-72 border-b md:border-b-0 md:border-r border-white/[0.08] bg-[#0c0c0e]/80 overflow-x-auto md:overflow-y-auto shrink-0 p-3 md:p-4 flex md:flex-col gap-1.5 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:bg-white/20 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-track]:bg-transparent"
             >
               <div className="hidden md:block px-3 pb-2 text-[11px] font-bold uppercase tracking-wider text-white/40">
                 Seasons
@@ -222,7 +222,7 @@ export default function MoreEpisodesPopover({
                           isSelected ? 'text-black/60 font-semibold' : 'text-white/40'
                         }`}
                       >
-                        {s.episode_count} eps
+                        {s.episode_count} {s.episode_count === 1 ? 'ep' : 'eps'}
                       </span>
                     ) : null}
                   </button>
@@ -252,7 +252,7 @@ export default function MoreEpisodesPopover({
                   const isCurrentEpisode =
                     Boolean(hasProgress) &&
                     epNum === currentEpisode &&
-                    (type === 'anime' || selectedSeason === activePlayingSeason);
+                    selectedSeason === activePlayingSeason;
 
                   const rawStill = ep.still_path;
                   const thumbUrl = rawStill
@@ -271,7 +271,7 @@ export default function MoreEpisodesPopover({
                       key={ep.id || epNum}
                       ref={isCurrentEpisode ? activeEpisodeRef : null}
                       data-episode-number={epNum}
-                      onClick={() => onEpisodeSelect(epNum, type === 'tv' ? selectedSeason : undefined)}
+                      onClick={() => onEpisodeSelect(epNum, selectedSeason)}
                       className={`w-full text-left group rounded-xl p-3 md:p-3.5 transition-all duration-200 flex items-center gap-4 md:gap-5 border cursor-pointer ${
                         isCurrentEpisode
                           ? 'bg-white/[0.10] border-white/30 shadow-[0_4px_20px_rgba(0,0,0,0.5)]'

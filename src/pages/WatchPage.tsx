@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { fetchAnimeDetails } from '../api/anilist';
+import { fetchAnimeDetails, resolveAnimeFranchise } from '../api/anilist';
+import type { AnimeFranchiseGroup, AnimeFranchiseEntry } from '../api/animeFranchise';
+import { getCachedAnimeFranchise } from '../api/animeFranchise';
 import { fetchDetails, fetchTVSeason, getSeedItem, resolveLogo, getCachedLogo } from '../api/tmdb';
 import { buildAnimeEpisodeList } from '../api/animeResolver';
 import { extractAnimeSeasons } from '../api/animeRelations';
 import WatchPageContent from '../components/WatchPage';
 import MoreEpisodesPopover from '../components/MoreEpisodesPopover';
+import AnimeFranchisePopover from '../components/AnimeFranchisePopover';
 import WatchPageSkeleton from '../components/WatchPageSkeleton';
 import { getWatchProgress, saveWatchProgress } from '../utils/preferences';
 
@@ -53,6 +56,10 @@ export default function WatchPage({ type }: WatchPageProps) {
       ? hasExplicitUrlProgress
         ? urlSeason || 1
         : savedProgress?.season || urlSeason || 1
+      : type === 'anime'
+      ? id
+        ? parseInt(id, 10)
+        : 1
       : 1;
 
   const resolvedEpisode =
@@ -71,6 +78,13 @@ export default function WatchPage({ type }: WatchPageProps) {
 
   const [selectedPopoverSeason, setSelectedPopoverSeason] = useState<number>(resolvedSeason);
   const [showMoreEpisodes, setShowMoreEpisodes] = useState(false);
+  const [showFranchiseBrowser, setShowFranchiseBrowser] = useState(false);
+  const [franchiseGroup, setFranchiseGroup] = useState<AnimeFranchiseGroup | null>(() => {
+    if (type !== 'anime') return null;
+    if (initialSeed?.franchiseGroup) return initialSeed.franchiseGroup;
+    const numericId = id ? parseInt(id, 10) : 0;
+    return numericId ? getCachedAnimeFranchise(numericId) : null;
+  });
 
   const [seasonData, setSeasonData] = useState<any>(() => {
     if (type === 'tv' && initialSeed?.['season/1'] && resolvedSeason === 1) {
@@ -113,9 +127,16 @@ export default function WatchPage({ type }: WatchPageProps) {
       if (type === 'anime' && seed.anilist_raw && !seed.animeGroup) {
         seed.animeGroup = { seasons: extractAnimeSeasons(seed.anilist_raw) };
       }
+      if (type === 'anime') {
+        const cachedFranchise = seed.franchiseGroup || getCachedAnimeFranchise(numericId);
+        if (cachedFranchise) setFranchiseGroup(cachedFranchise);
+      }
       setData(seed);
       setLoading(false);
     } else {
+      if (type === 'anime') {
+        setFranchiseGroup(getCachedAnimeFranchise(numericId));
+      }
       setLoading(true);
     }
 
@@ -132,6 +153,15 @@ export default function WatchPage({ type }: WatchPageProps) {
             details.animeGroup = { seasons: extractAnimeSeasons(details.anilist_raw) };
             setData({ ...details });
             setLoading(false);
+
+            // Resolve full multi-hop anime franchise group in parallel
+            resolveAnimeFranchise(numericId, { seedMedia: details })
+              .then((resolvedGroup) => {
+                if (mounted && resolvedGroup) {
+                  setFranchiseGroup(resolvedGroup);
+                }
+              })
+              .catch(() => {});
 
             const numEpisodes = details.number_of_episodes || 12;
             const streamEps = details.anilist_raw?.streamingEpisodes;
@@ -235,36 +265,132 @@ export default function WatchPage({ type }: WatchPageProps) {
     };
   }, [id, type]);
 
-  // Load season data for the More Episodes popover when switching seasons in TV mode
+  // Load season data for the More Episodes popover when switching seasons in TV or Anime mode
   useEffect(() => {
-    if (type !== 'tv' || !id || !data) return;
-    if (selectedPopoverSeason === resolvedSeason && seasonData) {
-      setPopoverSeasonData(seasonData);
-      return;
-    }
-    if (selectedPopoverSeason === 1 && data['season/1']) {
-      setPopoverSeasonData(data['season/1']);
-      return;
+    if (!id || !data) return;
+
+    if (type === 'tv') {
+      if (selectedPopoverSeason === resolvedSeason && seasonData) {
+        setPopoverSeasonData(seasonData);
+        return;
+      }
+      if (selectedPopoverSeason === 1 && data['season/1']) {
+        setPopoverSeasonData(data['season/1']);
+        return;
+      }
+
+      let mounted = true;
+      setLoadingEpisodes(true);
+      fetchTVSeason(parseInt(id, 10), selectedPopoverSeason)
+        .then((res) => {
+          if (mounted) {
+            setPopoverSeasonData(res);
+            setLoadingEpisodes(false);
+          }
+        })
+        .catch((e) => {
+          console.error('fetchTVSeason failed:', e);
+          if (mounted) setLoadingEpisodes(false);
+        });
+
+      return () => {
+        mounted = false;
+      };
     }
 
-    let mounted = true;
-    setLoadingEpisodes(true);
-    fetchTVSeason(parseInt(id, 10), selectedPopoverSeason)
-      .then((res) => {
-        if (mounted) {
-          setPopoverSeasonData(res);
-          setLoadingEpisodes(false);
-        }
-      })
-      .catch((e) => {
-        console.error('fetchTVSeason failed:', e);
-        if (mounted) setLoadingEpisodes(false);
-      });
+    if (type === 'anime') {
+      if (selectedPopoverSeason === resolvedSeason && seasonData) {
+        setPopoverSeasonData(seasonData);
+        return;
+      }
 
-    return () => {
-      mounted = false;
-    };
+      let mounted = true;
+      setLoadingEpisodes(true);
+      fetchAnimeDetails(selectedPopoverSeason)
+        .then(async (details) => {
+          if (!mounted || !details) return;
+          const numEpisodes = details.number_of_episodes || (details.format === 'MOVIE' ? 1 : 12);
+          const streamEps = details.anilist_raw?.streamingEpisodes;
+          const mergedEpisodes = await buildAnimeEpisodeList(
+            selectedPopoverSeason,
+            numEpisodes,
+            streamEps,
+            details.backdrop_path || data.backdrop_path
+          );
+          if (mounted) {
+            setPopoverSeasonData({ episodes: mergedEpisodes });
+            setLoadingEpisodes(false);
+          }
+        })
+        .catch((e) => {
+          console.error('fetchAnimeDetails for season failed:', e);
+          if (mounted) setLoadingEpisodes(false);
+        });
+
+      return () => {
+        mounted = false;
+      };
+    }
   }, [selectedPopoverSeason, resolvedSeason, id, type, data, seasonData]);
+
+  // Build ordered anime seasons list: series and canon movies in watching order first, then any standalone franchise movies
+  const animeSeasons = React.useMemo(() => {
+    if (type !== 'anime') return undefined;
+    if (franchiseGroup) {
+      const seen = new Set<number>();
+      const list: Array<{ id: number; season_number: number; name: string; episode_count?: number }> = [];
+
+      // 1. Main watching order continuity (series + canon sequel/prequel movies in order)
+      let sCount = 0;
+      for (const entry of franchiseGroup.mainContinuity) {
+        if (seen.has(entry.id)) continue;
+        seen.add(entry.id);
+        const isMovie = entry.format === 'MOVIE';
+        if (!isMovie) sCount += 1;
+        const label = isMovie
+          ? entry.title || 'Movie'
+          : entry.installmentLabel && franchiseGroup.mainContinuity.length > 1
+          ? `${entry.installmentLabel}: ${entry.title}`
+          : entry.title || `Season ${sCount}`;
+        list.push({
+          id: entry.id,
+          season_number: entry.id,
+          name: label,
+          episode_count: entry.episodes || (isMovie ? 1 : undefined),
+        });
+      }
+
+      // 2. Remaining franchise movies (after main series watching order)
+      for (const movie of franchiseGroup.categories.movies || []) {
+        if (seen.has(movie.id)) continue;
+        seen.add(movie.id);
+        list.push({
+          id: movie.id,
+          season_number: movie.id,
+          name: movie.title || 'Movie',
+          episode_count: movie.episodes || 1,
+        });
+      }
+
+      // Ensure current anime is included if it was an extra/special opened directly
+      const currentNumericId = id ? parseInt(id, 10) : 0;
+      if (currentNumericId && !seen.has(currentNumericId) && data) {
+        list.unshift({
+          id: currentNumericId,
+          season_number: currentNumericId,
+          name: data.title || data.name || 'Current',
+          episode_count: data.number_of_episodes || undefined,
+        });
+      }
+
+      return list;
+    }
+
+    if (data?.animeGroup?.seasons && Array.isArray(data.animeGroup.seasons)) {
+      return data.animeGroup.seasons;
+    }
+    return undefined;
+  }, [type, franchiseGroup, data, id]);
 
   if (loading && !data) {
     return (
@@ -333,15 +459,25 @@ export default function WatchPage({ type }: WatchPageProps) {
       saveWatchProgress('tv', id, { season: targetS, episode: epNum, progress: 0.35 });
       navigate(`/play/tv/${id}/${targetS}/${epNum}`);
     } else if (type === 'anime') {
-      saveWatchProgress('anime', id, { episode: epNum, progress: 0.35 });
-      navigate(`/play/anime/${id}/${epNum}`);
+      const targetAnimeId = sNum || selectedPopoverSeason || parseInt(id, 10);
+      saveWatchProgress('anime', String(targetAnimeId), { episode: epNum, progress: 0.35 });
+      navigate(`/play/anime/${targetAnimeId}/${epNum}`);
     }
   };
 
   const activePopoverEpisodes =
-    type === 'anime'
-      ? seasonData?.episodes || []
-      : popoverSeasonData?.episodes || seasonData?.episodes || [];
+    selectedPopoverSeason === resolvedSeason
+      ? seasonData?.episodes || popoverSeasonData?.episodes || []
+      : popoverSeasonData?.episodes || [];
+
+  const handleSelectFranchiseEntry = (entry: AnimeFranchiseEntry) => {
+    setShowFranchiseBrowser(false);
+    setShowMoreEpisodes(false);
+    const currentId = id ? parseInt(id, 10) : 0;
+    if (entry.id && entry.id !== currentId) {
+      navigate(`/anime/${entry.id}`);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-black font-sans text-white relative overflow-hidden">
@@ -353,13 +489,18 @@ export default function WatchPage({ type }: WatchPageProps) {
           seasonNumber={type === 'tv' ? resolvedSeason : (data?.tmdb_season || 1)}
           episodeNumber={type === 'tv' || type === 'anime' ? resolvedEpisode : 1}
           seasonData={type === 'tv' || type === 'anime' ? seasonData : undefined}
+          franchiseGroup={type === 'anime' ? franchiseGroup : null}
           hasProgress={hasProgress}
           progressPercent={progressPercent}
+          isPopoverOpen={showMoreEpisodes || showFranchiseBrowser}
           onPlay={handlePrimaryPlay}
           onPlayFromBeginning={handlePlayFromBeginning}
           onOpenMoreEpisodes={() => {
             setSelectedPopoverSeason(resolvedSeason);
             setShowMoreEpisodes(true);
+          }}
+          onOpenFranchiseBrowser={() => {
+            setShowFranchiseBrowser(true);
           }}
         />
       </div>
@@ -374,7 +515,7 @@ export default function WatchPage({ type }: WatchPageProps) {
           item={data}
           logoUrl={resolvedLogoUrl}
           backdropPath={data.backdrop_path}
-          seasons={type === 'tv' ? data.seasons || [] : undefined}
+          seasons={type === 'tv' ? data.seasons || [] : animeSeasons}
           selectedSeason={selectedPopoverSeason}
           activePlayingSeason={resolvedSeason}
           currentEpisode={resolvedEpisode}
@@ -383,6 +524,18 @@ export default function WatchPage({ type }: WatchPageProps) {
           loadingEpisodes={loadingEpisodes}
           onSeasonChange={(newSeason) => setSelectedPopoverSeason(newSeason)}
           onEpisodeSelect={handleEpisodeSelectFromPopover}
+        />
+      )}
+
+      {/* Interactive Anime Extras Browser Popover */}
+      {type === 'anime' && (
+        <AnimeFranchisePopover
+          isOpen={showFranchiseBrowser}
+          onClose={() => setShowFranchiseBrowser(false)}
+          franchiseGroup={franchiseGroup}
+          currentAnimeId={id ? parseInt(id, 10) : Number(data?.id || 0)}
+          logoUrl={resolvedLogoUrl}
+          onSelectEntry={handleSelectFranchiseEntry}
         />
       )}
     </div>

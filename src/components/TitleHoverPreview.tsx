@@ -8,9 +8,6 @@ import {
   fetchDetails,
   resolveLogo,
   getCachedLogo,
-  getCachedOrganicBackdrop,
-  resolveOrganicBackdrop,
-  markOrganicBackdropFailed,
 } from '../api/tmdb';
 import { fetchAnimeDetails } from '../api/anilist';
 import { buildAnimeEpisodeList } from '../api/animeResolver';
@@ -23,10 +20,11 @@ import {
 } from '../utils/preferences';
 import RatingRing from './MiyoroRatingRing';
 
-// 420ms hover delay (within 350ms – 500ms window)
-const HOVER_DELAY_MS = 420;
-const POP_IN_DURATION_MS = 420;
-const POP_OUT_DURATION_MS = 280;
+// Hover-intent & Netflix-style same-card transformation timings
+export const HOVER_DELAY_MS = 380;
+export const CLOSE_DELAY_MS = 95;
+export const EXPAND_DURATION_MS = 380;
+export const COLLAPSE_DURATION_MS = 340;
 
 const TMDB_GENRE_MAP: Record<number, string> = {
   28: 'Action',
@@ -58,7 +56,7 @@ const TMDB_GENRE_MAP: Record<number, string> = {
   10768: 'War & Politics',
 };
 
-interface ActiveHoverTarget {
+export interface ActiveHoverTarget {
   id: string;
   item: any;
   anchorEl: HTMLElement;
@@ -66,20 +64,44 @@ interface ActiveHoverTarget {
 }
 
 type Listener = (target: ActiveHoverTarget | null, immediate?: boolean) => void;
+type ActiveCardSubscriptionListener = (
+  activeAnchorEl: HTMLElement | null,
+  activeId: string | null
+) => void;
 
 let currentTarget: ActiveHoverTarget | null = null;
 let pendingTarget: ActiveHoverTarget | null = null;
+let transformingAnchorEl: HTMLElement | null = null;
+let transformingId: string | null = null;
 let hoverTimer: ReturnType<typeof setTimeout> | null = null;
 let closeTimer: ReturnType<typeof setTimeout> | null = null;
 let isPointerOverCard = false;
 let isPointerOverOverlay = false;
 const listeners = new Set<Listener>();
+const activeCardListeners = new Set<ActiveCardSubscriptionListener>();
 
 // In-memory metadata cache for instant overlay rendering once prefetched
 const detailsCache = new Map<string, any>();
 
 function notifyListeners(immediate = false) {
   listeners.forEach((fn) => fn(currentTarget, immediate));
+}
+
+export function setTransformingCardState(
+  anchorEl: HTMLElement | null,
+  id: string | null
+) {
+  if (transformingAnchorEl === anchorEl && transformingId === id) return;
+  transformingAnchorEl = anchorEl;
+  transformingId = id;
+  activeCardListeners.forEach((fn) => fn(transformingAnchorEl, transformingId));
+}
+
+export function getTransformingCardState(): {
+  anchorEl: HTMLElement | null;
+  id: string | null;
+} {
+  return { anchorEl: transformingAnchorEl, id: transformingId };
 }
 
 function clearTimers() {
@@ -98,6 +120,9 @@ export function dismissTitleHoverPreview(immediate = false) {
   pendingTarget = null;
   isPointerOverCard = false;
   isPointerOverOverlay = false;
+  if (immediate) {
+    setTransformingCardState(null, null);
+  }
   if (currentTarget !== null || immediate) {
     currentTarget = null;
     notifyListeners(immediate);
@@ -110,10 +135,10 @@ function scheduleCloseIfOutside() {
     if (!isPointerOverCard && !isPointerOverOverlay) {
       dismissTitleHoverPreview(false);
     }
-  }, 90);
+  }, CLOSE_DELAY_MS);
 }
 
-function getItemKey(item: any): string {
+export function getItemKey(item: any): string {
   if (!item) return '';
   const source =
     item.source === 'anilist'
@@ -126,7 +151,6 @@ function prefetchItemMetadata(item: any) {
   if (!item || !item.id) return;
   const key = getItemKey(item);
 
-  resolveOrganicBackdrop(item).catch(() => {});
   resolveLogo(item).catch(() => {});
 
   if (item.source === 'anilist') {
@@ -158,6 +182,11 @@ function prefetchItemMetadata(item: any) {
   }
 }
 
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || !window.matchMedia) return false;
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
 export function useTitleHoverPreview(
   item: any,
   anchorRef: React.RefObject<HTMLElement | null>,
@@ -167,30 +196,43 @@ export function useTitleHoverPreview(
   const onNavigateRef = useRef(options?.onNavigate);
   onNavigateRef.current = options?.onNavigate;
 
-  const handleMouseEnter = useCallback(
-    (e: React.MouseEvent) => {
-      if (options?.disabled || !item || !item.id) return;
-      // Ignore synthesized touch events on mobile
-      if (
-        typeof window !== 'undefined' &&
-        window.matchMedia &&
-        !window.matchMedia('(hover: hover)').matches
-      ) {
-        return;
-      }
-      // Do not arm while user is dragging/pressing mouse buttons
-      if (e.buttons !== 0) return;
+  const [isTransforming, setIsTransforming] = useState<boolean>(() => {
+    const anchorEl = anchorRef.current;
+    return Boolean(
+      anchorEl &&
+        transformingAnchorEl === anchorEl &&
+        transformingId === itemKey
+    );
+  });
 
-      const anchorEl = anchorRef.current || (e.currentTarget as HTMLElement);
-      if (!anchorEl) return;
+  useEffect(() => {
+    const handleActiveChange: ActiveCardSubscriptionListener = (
+      activeAnchor,
+      activeId
+    ) => {
+      const anchorEl = anchorRef.current;
+      const matches = Boolean(
+        anchorEl && activeAnchor === anchorEl && activeId === itemKey
+      );
+      setIsTransforming((prev) => (prev !== matches ? matches : prev));
+    };
 
+    activeCardListeners.add(handleActiveChange);
+    handleActiveChange(transformingAnchorEl, transformingId);
+    return () => {
+      activeCardListeners.delete(handleActiveChange);
+    };
+  }, [itemKey, anchorRef]);
+
+  const activateForElement = useCallback(
+    (anchorEl: HTMLElement) => {
       isPointerOverCard = true;
       if (closeTimer) {
         clearTimeout(closeTimer);
         closeTimer = null;
       }
 
-      // If this exact card already owns the open overlay, keep it open
+      // If this exact card already owns the open transformation, keep it open
       if (
         currentTarget &&
         currentTarget.id === itemKey &&
@@ -199,7 +241,7 @@ export function useTitleHoverPreview(
         return;
       }
 
-      // If another card's overlay was open, animate it out when moving to a new card
+      // If another card's transformation was open, collapse it gracefully when moving to a new card
       if (
         currentTarget &&
         (currentTarget.id !== itemKey || currentTarget.anchorEl !== anchorEl)
@@ -221,7 +263,7 @@ export function useTitleHoverPreview(
       };
       pendingTarget = target;
 
-      // Start background metadata & logo prefetch immediately so it is ready when the overlay opens
+      // Start background metadata & logo prefetch immediately so it is ready when the card expands
       prefetchItemMetadata(item);
 
       hoverTimer = setTimeout(() => {
@@ -234,10 +276,33 @@ export function useTitleHoverPreview(
         }
         if (!anchorEl.isConnected) return;
         currentTarget = target;
+        setTransformingCardState(anchorEl, itemKey);
         notifyListeners(false);
       }, HOVER_DELAY_MS);
     },
-    [item, itemKey, anchorRef, options?.disabled]
+    [item, itemKey]
+  );
+
+  const handleMouseEnter = useCallback(
+    (e: React.MouseEvent) => {
+      if (options?.disabled || !item || !item.id) return;
+      // Ignore synthesized touch events on mobile/touch-only devices
+      if (
+        typeof window !== 'undefined' &&
+        window.matchMedia &&
+        !window.matchMedia('(hover: hover)').matches
+      ) {
+        return;
+      }
+      // Do not arm while user is dragging/pressing mouse buttons
+      if (e.buttons !== 0) return;
+
+      const anchorEl = anchorRef.current || (e.currentTarget as HTMLElement);
+      if (!anchorEl) return;
+
+      activateForElement(anchorEl);
+    },
+    [item, anchorRef, options?.disabled, activateForElement]
   );
 
   const handleMouseLeave = useCallback(() => {
@@ -263,6 +328,31 @@ export function useTitleHoverPreview(
     pendingTarget = null;
   }, []);
 
+  const handleFocus = useCallback(
+    (e: React.FocusEvent) => {
+      if (options?.disabled || !item || !item.id) return;
+      if (
+        typeof window !== 'undefined' &&
+        window.matchMedia &&
+        !window.matchMedia('(hover: hover)').matches
+      ) {
+        return;
+      }
+      const targetEl = e.currentTarget as HTMLElement;
+      if (typeof targetEl.matches === 'function' && !targetEl.matches(':focus-visible')) {
+        return;
+      }
+      const anchorEl = anchorRef.current || targetEl;
+      if (!anchorEl) return;
+      activateForElement(anchorEl);
+    },
+    [item, anchorRef, options?.disabled, activateForElement]
+  );
+
+  const handleBlur = useCallback(() => {
+    handleMouseLeave();
+  }, [handleMouseLeave]);
+
   useEffect(() => {
     return () => {
       if (pendingTarget?.id === itemKey) {
@@ -279,9 +369,12 @@ export function useTitleHoverPreview(
   }, [itemKey]);
 
   return {
+    isTransforming,
     onMouseEnter: handleMouseEnter,
     onMouseLeave: handleMouseLeave,
     onMouseDown: handleMouseDown,
+    onFocus: handleFocus,
+    onBlur: handleBlur,
   };
 }
 
@@ -336,6 +429,10 @@ function resolveDurationOrSeasons(
       return `${episodes} ${episodes === 1 ? 'Episode' : 'Episodes'}`;
     }
   } else if (mediaType === 'anime') {
+    const franchiseSeasons = item?.franchiseGroup?.mainSeasonCount;
+    if (typeof franchiseSeasons === 'number' && franchiseSeasons > 1) {
+      return `${franchiseSeasons} Seasons`;
+    }
     const episodes =
       d?.number_of_episodes ??
       d?.episodes ??
@@ -411,74 +508,92 @@ function extractGenres(item: any, details: any): string[] {
   return list.slice(0, 3);
 }
 
-interface OverlayGeometry {
+export interface OverlayGeometry {
   top: number;
   left: number;
   width: number;
+  imageHeight: number;
+  infoHeight: number;
+  totalHeight: number;
+  anchorRect: {
+    top: number;
+    left: number;
+    width: number;
+    height: number;
+  };
+  /** Initial translation & scale so the card morphs directly from the exact hovered card position */
+  initialTranslateX: number;
+  initialTranslateY: number;
+  initialScaleX: number;
+  initialScaleY: number;
+  isLandscapeCard: boolean;
+  horizontalAlignment: 'left' | 'center' | 'right';
   transformOrigin: string;
 }
 
-function computeOverlayGeometry(anchorEl: HTMLElement): OverlayGeometry | null {
-  if (typeof window === 'undefined' || !anchorEl.isConnected) return null;
-  const rect = anchorEl.getBoundingClientRect();
-  if (rect.width === 0 || rect.height === 0) return null;
+export function computeOverlayGeometryFromRect(
+  rect: { top: number; left: number; width: number; height: number },
+  viewport: { width: number; height: number },
+  bounds?: { minLeft?: number; maxRight?: number; minTop?: number; maxBottom?: number }
+): OverlayGeometry | null {
+  if (rect.width <= 0 || rect.height <= 0) return null;
 
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+  const vw = viewport.width;
+  const vh = viewport.height;
 
   // Determine whether the hovered card is landscape (16:9 row card) or portrait (2:3 poster card)
   const isLandscapeCard = rect.width > rect.height * 1.15;
 
-  // Target width for the expanded 16:9 preview card:
-  // - For landscape row cards: match card width or slightly expand (clamped 330px..425px)
-  // - For portrait grid/Top10/filmography cards: expand to a balanced 320px..370px preview card
+  // Netflix-style expansion width:
+  // - Landscape cards expand cleanly (~1.38x, clamped 330px..400px) so the card visibly grows outward from its slot
+  // - Portrait cards transform into a balanced 330px..380px expanded preview card
   const desiredWidth = isLandscapeCard
-    ? Math.min(Math.max(rect.width * 1.03, 330), 425)
-    : Math.min(Math.max(rect.width * 1.72, 320), 370);
+    ? Math.min(Math.max(Math.round(rect.width * 1.38), 330), 400)
+    : Math.min(Math.max(Math.round(rect.width * 1.68), 330), 380);
 
-  // Geometric non-obstruction bounds:
-  // Stay clear of desktop left navigation Sidebar (88px wide on md+) and right scrollbar/edge
+  // Stay clear of desktop left navigation Sidebar (88px wide on md+) and right viewport edge
   const desktopSidebarClearance = vw >= 768 ? 98 : 12;
-  let minLeft = desktopSidebarClearance;
-  let maxRight = vw - 16;
-
-  // If the card is inside a modal container, respect its visible horizontal bounds
-  const modalContent = anchorEl.closest(
-    '[role="dialog"] > div'
-  ) as HTMLElement | null;
-  if (modalContent) {
-    const modalRect = modalContent.getBoundingClientRect();
-    minLeft = Math.max(16, modalRect.left + 16);
-    maxRight = Math.min(vw - 16, modalRect.right - 16);
-  }
+  const minLeft = bounds?.minLeft ?? desktopSidebarClearance;
+  const maxRight = bounds?.maxRight ?? vw - 16;
 
   const width = Math.min(desiredWidth, Math.max(260, maxRight - minLeft));
-
-  // Estimate total overlay height: 16:9 image + ~154px info drawer
   const imageHeight = Math.round((width * 9) / 16);
-  const infoHeight = 154;
+  const infoHeight = 156;
   const totalHeight = imageHeight + infoHeight;
 
-  const minTop = modalContent
-    ? Math.max(16, modalContent.getBoundingClientRect().top + 16)
-    : 16;
-  const maxBottom = modalContent
-    ? Math.min(vh - 16, modalContent.getBoundingClientRect().bottom - 16)
-    : vw >= 768
-    ? vh - 16
-    : vh - 76; // Stay clear of mobile bottom nav bar
+  const minTop = bounds?.minTop ?? 16;
+  const maxBottom =
+    bounds?.maxBottom ?? (vw >= 768 ? vh - 16 : vh - 76);
 
   const cardCenterX = rect.left + rect.width / 2;
   const cardCenterY = rect.top + rect.height / 2;
 
-  // Center horizontally over the hovered card, clamped strictly inside [minLeft, maxRight - width]
+  // Determine horizontal expansion alignment (left edge / first card vs centered vs right edge / last card)
+  let horizontalAlignment: 'left' | 'center' | 'right' = 'center';
   let left = Math.round(cardCenterX - width / 2);
+
+  // If the card is near the left boundary (e.g. first visible card in a row), anchor left edge and expand rightward
+  if (rect.left <= minLeft + 28 || left < minLeft) {
+    left = Math.max(Math.round(minLeft), Math.round(rect.left));
+    horizontalAlignment = 'left';
+  } else if (rect.left + rect.width >= maxRight - 28 || left + width > maxRight) {
+    // If the card is near the right boundary (e.g. last visible card in a row), anchor right edge and expand leftward
+    left = Math.min(
+      Math.round(maxRight - width),
+      Math.round(rect.left + rect.width - width)
+    );
+    if (left < minLeft) left = Math.round(minLeft);
+    horizontalAlignment = 'right';
+  }
+
   if (left < minLeft) left = Math.round(minLeft);
   if (left + width > maxRight) left = Math.round(maxRight - width);
 
-  // Align vertically so the 16:9 image aligns naturally over the card, clamped inside [minTop, maxBottom - totalHeight]
+  // Vertical positioning:
+  // Center the expanded 16:9 artwork over the original card's vertical center (with slight upward lift like Netflix)
+  // so the artwork grows from the card and the details drawer reveals underneath it.
   let top = isLandscapeCard
-    ? Math.round(rect.top - 10)
+    ? Math.round(rect.top - (imageHeight - rect.height) / 2 - 12)
     : Math.round(cardCenterY - totalHeight / 2);
 
   if (top + totalHeight > maxBottom) {
@@ -488,19 +603,73 @@ function computeOverlayGeometry(anchorEl: HTMLElement): OverlayGeometry | null {
     top = Math.round(minTop);
   }
 
-  const originX = Math.round(
-    Math.min(Math.max(cardCenterX - left, 24), width - 24)
-  );
-  const originY = Math.round(
-    Math.min(Math.max(cardCenterY - top, 24), totalHeight - 24)
-  );
+  // Exact same-card morph transform from anchorRect -> expanded target (top, left, width)
+  // Using transformOrigin '0px 0px', at t=0 the card sits at (rect.left, rect.top) with width=rect.width
+  const initialTranslateX = Math.round((rect.left - left) * 100) / 100;
+  const initialTranslateY = Math.round((rect.top - top) * 100) / 100;
+  const initialScaleX = Math.round((rect.width / width) * 10000) / 10000;
+  const initialScaleY = isLandscapeCard
+    ? initialScaleX
+    : Math.round((rect.width / width) * 10000) / 10000;
 
   return {
     top,
     left,
     width,
-    transformOrigin: `${originX}px ${originY}px`,
+    imageHeight,
+    infoHeight,
+    totalHeight,
+    anchorRect: {
+      top: rect.top,
+      left: rect.left,
+      width: rect.width,
+      height: rect.height,
+    },
+    initialTranslateX,
+    initialTranslateY,
+    initialScaleX,
+    initialScaleY,
+    isLandscapeCard,
+    horizontalAlignment,
+    transformOrigin: '0px 0px',
   };
+}
+
+export function computeOverlayGeometry(anchorEl: HTMLElement): OverlayGeometry | null {
+  if (typeof window === 'undefined' || !anchorEl.isConnected) return null;
+  const rect = anchorEl.getBoundingClientRect();
+  if (rect.width === 0 || rect.height === 0) return null;
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+
+  let bounds:
+    | { minLeft?: number; maxRight?: number; minTop?: number; maxBottom?: number }
+    | undefined;
+
+  const modalContent = anchorEl.closest(
+    '[role="dialog"] > div'
+  ) as HTMLElement | null;
+  if (modalContent) {
+    const modalRect = modalContent.getBoundingClientRect();
+    bounds = {
+      minLeft: Math.max(16, modalRect.left + 16),
+      maxRight: Math.min(vw - 16, modalRect.right - 16),
+      minTop: Math.max(16, modalRect.top + 16),
+      maxBottom: Math.min(vh - 16, modalRect.bottom - 16),
+    };
+  }
+
+  return computeOverlayGeometryFromRect(
+    {
+      top: rect.top,
+      left: rect.left,
+      width: rect.width,
+      height: rect.height,
+    },
+    { width: vw, height: vh },
+    bounds
+  );
 }
 
 export const TitleHoverPreviewPortal: React.FC = () => {
@@ -514,67 +683,93 @@ export const TitleHoverPreviewPortal: React.FC = () => {
     'entering'
   );
   const [details, setDetails] = useState<any>(null);
-  const [organicBackdrop, setOrganicBackdrop] = useState<string | null>(null);
-  const [organicFailed, setOrganicFailed] = useState(false);
-  const [logo, setLogo] = useState<string | null>(null);
+  const [logoState, setLogoState] = useState<{ id: string; url: string | null } | null>(null);
   const [inLib, setInLib] = useState(false);
   const [liked, setLiked] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unmountRafRef = useRef<number | null>(null);
 
   const navigate = useNavigate();
   const location = useLocation();
 
   useEffect(() => {
-    const listener: Listener = (target, immediate = false) => {
+    const clearExitTimers = () => {
       if (exitTimerRef.current) {
         clearTimeout(exitTimerRef.current);
         exitTimerRef.current = null;
       }
+      if (unmountRafRef.current !== null) {
+        cancelAnimationFrame(unmountRafRef.current);
+        unmountRafRef.current = null;
+      }
+    };
+
+    const listener: Listener = (target, immediate = false) => {
+      clearExitTimers();
 
       if (target) {
         const geom = computeOverlayGeometry(target.anchorEl);
         if (!geom) {
+          setTransformingCardState(null, null);
           setRenderedTarget(null);
           setGeometry(null);
           return;
         }
-        // Set target, geometry, and initial 'entering' state synchronously in the same render batch
-        // so the portal DOM node mounts immediately at opacity: 0, scale(0.78) on frame 0
+        setTransformingCardState(target.anchorEl, target.id);
         setGeometry(geom);
         setRenderedTarget(target);
         setAnimPhase('entering');
       } else if (immediate) {
+        setTransformingCardState(null, null);
         setAnimPhase('exiting');
         setRenderedTarget(null);
         setGeometry(null);
       } else {
+        // Refresh anchor geometry before collapsing back so the card returns to its exact slot
+        let isPortraitAnchor = false;
+        setRenderedTarget((prevTarget) => {
+          if (prevTarget && prevTarget.anchorEl.isConnected) {
+            const updatedGeom = computeOverlayGeometry(prevTarget.anchorEl);
+            if (updatedGeom) {
+              isPortraitAnchor = !updatedGeom.isLandscapeCard;
+              setGeometry(updatedGeom);
+            }
+          }
+          return prevTarget;
+        });
         setAnimPhase('exiting');
+        if (isPortraitAnchor) {
+          setTransformingCardState(null, null);
+        }
+        const collapseMs = prefersReducedMotion() ? 140 : COLLAPSE_DURATION_MS;
         exitTimerRef.current = setTimeout(() => {
-          setRenderedTarget(null);
-          setGeometry(null);
           exitTimerRef.current = null;
-        }, POP_OUT_DURATION_MS + 20);
+          // Restore underlying card first so it is painted underneath the aligned portal before unmount (zero blink)
+          setTransformingCardState(null, null);
+          unmountRafRef.current = requestAnimationFrame(() => {
+            unmountRafRef.current = null;
+            setRenderedTarget(null);
+            setGeometry(null);
+          });
+        }, collapseMs);
       }
     };
     listeners.add(listener);
     return () => {
       listeners.delete(listener);
-      if (exitTimerRef.current) {
-        clearTimeout(exitTimerRef.current);
-      }
+      clearExitTimers();
     };
   }, []);
 
-  // Force the browser to commit the initial 'entering' styles (opacity: 0, scale: 0.78) to the mounted DOM node
-  // before transitioning to 'entered', guaranteeing a buttery-smooth 60fps pop-in animation every single time.
+  // Commit the initial 'entering' morph frame (matching the hovered card's exact bounding box)
+  // before transitioning to the expanded 'entered' geometry on the next animation frame.
   useLayoutEffect(() => {
     if (!renderedTarget || !geometry || animPhase !== 'entering') return;
     const node = dialogRef.current;
     if (node) {
-      // Synchronous reflow flush ensures the browser commits initial opacity:0 & scale(0.78)
       void node.getBoundingClientRect();
     }
     const rafId = requestAnimationFrame(() => {
@@ -590,8 +785,13 @@ export const TitleHoverPreviewPortal: React.FC = () => {
 
   // Dismiss on scroll, wheel, resize, or Escape key
   useEffect(() => {
-    const handleScrollOrResize = () => {
-      if (currentTarget || pendingTarget) {
+    const handleScrollOrWheel = () => {
+      if (currentTarget || pendingTarget || transformingAnchorEl) {
+        dismissTitleHoverPreview(false);
+      }
+    };
+    const handleResize = () => {
+      if (currentTarget || pendingTarget || transformingAnchorEl) {
         dismissTitleHoverPreview(true);
       }
     };
@@ -601,19 +801,19 @@ export const TitleHoverPreviewPortal: React.FC = () => {
       }
     };
 
-    window.addEventListener('scroll', handleScrollOrResize, {
+    window.addEventListener('scroll', handleScrollOrWheel, {
       capture: true,
       passive: true,
     });
-    window.addEventListener('wheel', handleScrollOrResize, { passive: true });
-    window.addEventListener('resize', handleScrollOrResize, { passive: true });
+    window.addEventListener('wheel', handleScrollOrWheel, { passive: true });
+    window.addEventListener('resize', handleResize, { passive: true });
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.removeEventListener('scroll', handleScrollOrResize, {
+      window.removeEventListener('scroll', handleScrollOrWheel, {
         capture: true,
       });
-      window.removeEventListener('wheel', handleScrollOrResize);
-      window.removeEventListener('resize', handleScrollOrResize);
+      window.removeEventListener('wheel', handleScrollOrWheel);
+      window.removeEventListener('resize', handleResize);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, []);
@@ -622,16 +822,13 @@ export const TitleHoverPreviewPortal: React.FC = () => {
   useEffect(() => {
     if (!renderedTarget) {
       setDetails(null);
-      setOrganicBackdrop(null);
-      setOrganicFailed(false);
-      setLogo(null);
+      setLogoState(null);
       setImgLoaded(false);
       return;
     }
 
     const { item, id } = renderedTarget;
     setImgLoaded(false);
-    setOrganicFailed(false);
 
     const mediaType = resolveMediaType(item);
     setInLib(isInLibrary(mediaType, item.id));
@@ -669,39 +866,16 @@ export const TitleHoverPreviewPortal: React.FC = () => {
 
   useEffect(() => {
     if (!renderedTarget) return;
-    const { item } = renderedTarget;
-    const cachedOrganic = getCachedOrganicBackdrop(item);
-    if (cachedOrganic !== undefined) {
-      setOrganicBackdrop(cachedOrganic);
-      return;
-    }
-    setOrganicBackdrop(null);
-    let mounted = true;
-    resolveOrganicBackdrop(item)
-      .then((found) => {
-        if (mounted) setOrganicBackdrop(found || null);
-      })
-      .catch(() => {
-        if (mounted) setOrganicBackdrop(null);
-      });
-    return () => {
-      mounted = false;
-    };
-  }, [renderedTarget]);
-
-  useEffect(() => {
-    if (!renderedTarget) return;
-    const { item } = renderedTarget;
+    const { item, id } = renderedTarget;
     const cached = getCachedLogo(item);
     if (cached) {
-      setLogo(cached);
+      setLogoState({ id, url: cached });
       return;
     }
-    setLogo(null);
     let mounted = true;
     resolveLogo(item)
       .then((found) => {
-        if (mounted) setLogo(found || null);
+        if (mounted) setLogoState({ id, url: found || null });
       })
       .catch(() => {});
     return () => {
@@ -712,8 +886,13 @@ export const TitleHoverPreviewPortal: React.FC = () => {
   if (!renderedTarget || !geometry || typeof document === 'undefined') return null;
 
   const { item, onNavigate } = renderedTarget;
+  const activeLogo =
+    logoState && logoState.id === renderedTarget.id
+      ? logoState.url
+      : getCachedLogo(item);
   const isVisiblePhase = animPhase === 'entered';
   const isExitingPhase = animPhase === 'exiting';
+  const reducedMotion = prefersReducedMotion();
   const mediaType = resolveMediaType(item);
   const merged = details ? { ...item, ...details } : item;
 
@@ -742,11 +921,6 @@ export const TitleHoverPreviewPortal: React.FC = () => {
       ? rawPoster
       : `${IMAGE_BASE_URL}${rawPoster}`
     : '';
-
-  const hasActiveOrganicBackdrop = Boolean(organicBackdrop && !organicFailed);
-  const displayBackdropUrl = hasActiveOrganicBackdrop
-    ? (organicBackdrop as string)
-    : backdropUrl;
 
   const typeLabel =
     mediaType === 'anime' ? 'Anime' : mediaType === 'tv' ? 'Series' : 'Movie';
@@ -818,40 +992,72 @@ export const TitleHoverPreviewPortal: React.FC = () => {
     setLiked(next === 'like');
   };
 
-  // Pure GPU-composited inline transform + opacity transitions (compatible with Tailwind v4)
-  const cardTransform = isVisiblePhase
-    ? 'translate3d(0, 0px, 0) scale(1)'
-    : isExitingPhase
-    ? 'translate3d(0, 10px, 0) scale(0.84)'
-    : 'translate3d(0, 14px, 0) scale(0.78)';
+  // Same-Card Morph Transform:
+  // Frame 0 and exit morph smoothly back toward the anchor card position & scale
+  const anchorMorphTransform = `translate3d(${geometry.initialTranslateX}px, ${geometry.initialTranslateY}px, 0) scale(${geometry.initialScaleX}, ${geometry.initialScaleY})`;
 
-  const cardTransition = isVisiblePhase
-    ? `transform ${POP_IN_DURATION_MS}ms cubic-bezier(0.16, 1, 0.3, 1), opacity 320ms cubic-bezier(0.16, 1, 0.3, 1)`
-    : `transform ${POP_OUT_DURATION_MS}ms cubic-bezier(0.32, 0, 0.15, 1), opacity 240ms cubic-bezier(0.32, 0, 0.15, 1)`;
+  const cardTransform = reducedMotion
+    ? 'translate3d(0px, 0px, 0) scale(1)'
+    : isVisiblePhase
+    ? 'translate3d(0px, 0px, 0) scale(1)'
+    : anchorMorphTransform;
+
+  const cardOpacity = reducedMotion
+    ? isVisiblePhase
+      ? 1
+      : 0
+    : geometry.isLandscapeCard
+    ? 1
+    : isVisiblePhase
+    ? 1
+    : 0;
+
+  const cardTransition = reducedMotion
+    ? 'opacity 180ms ease-out'
+    : isVisiblePhase
+    ? `transform ${EXPAND_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease-out, box-shadow ${EXPAND_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1), border-radius ${EXPAND_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`
+    : `transform ${COLLAPSE_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${
+        geometry.isLandscapeCard ? COLLAPSE_DURATION_MS : Math.round(COLLAPSE_DURATION_MS * 0.88)
+      }ms cubic-bezier(0.4, 0, 0.2, 1), box-shadow ${COLLAPSE_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1), border-radius ${COLLAPSE_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`;
 
   return createPortal(
     <div
       ref={dialogRef}
       role="dialog"
       aria-label={`${title} preview`}
+      data-card-transform-phase={animPhase}
+      data-horizontal-align={geometry.horizontalAlignment}
       style={{
         position: 'fixed',
         top: `${geometry.top}px`,
         left: `${geometry.left}px`,
         width: `${geometry.width}px`,
         transformOrigin: geometry.transformOrigin,
-        opacity: isVisiblePhase ? 1 : 0,
+        opacity: cardOpacity,
         transform: cardTransform,
         transition: cardTransition,
+        borderRadius: isVisiblePhase
+          ? '14px'
+          : geometry.isLandscapeCard
+          ? `${Math.round(12 / Math.max(0.5, geometry.initialScaleX))}px`
+          : '8px',
+        boxShadow: isVisiblePhase
+          ? '0 28px 75px rgba(0,0,0,0.95), 0 10px 30px rgba(0,0,0,0.85), 0 0 32px rgba(255,255,255,0.08)'
+          : '0 4px 15px rgba(0,0,0,0.5), 0 0 20px rgba(255,255,255,0.06)',
         willChange: 'transform, opacity',
       }}
       onMouseEnter={() => {
-        if (isExitingPhase) {
+        if (isExitingPhase && renderedTarget) {
           if (exitTimerRef.current) {
             clearTimeout(exitTimerRef.current);
             exitTimerRef.current = null;
           }
+          if (unmountRafRef.current !== null) {
+            cancelAnimationFrame(unmountRafRef.current);
+            unmountRafRef.current = null;
+          }
           currentTarget = renderedTarget;
+          setTransformingCardState(renderedTarget.anchorEl, renderedTarget.id);
           setAnimPhase('entered');
         }
         isPointerOverOverlay = true;
@@ -862,35 +1068,33 @@ export const TitleHoverPreviewPortal: React.FC = () => {
       }}
       onMouseLeave={() => {
         isPointerOverOverlay = false;
-        dismissTitleHoverPreview(false);
+        scheduleCloseIfOutside();
       }}
       onClick={handleOpenDetails}
-      className={`z-[300] rounded-2xl overflow-hidden bg-[#161618] border border-white/15 ring-1 ring-white/[0.06] shadow-[0_28px_75px_rgba(0,0,0,0.95),0_10px_30px_rgba(0,0,0,0.85),0_0_32px_rgba(255,255,255,0.07)] cursor-pointer select-none ${
+      className={`z-[300] overflow-hidden bg-[#161618] border border-white/15 ring-1 ring-white/[0.06] cursor-pointer select-none ${
         isExitingPhase ? 'pointer-events-none' : 'pointer-events-auto'
       }`}
     >
-      {/* Top 16:9 Artwork Frame with Organic Backdrop or Fallback Clear Logo & Rating Ring */}
+      {/* Top 16:9 Artwork Frame with Clear Logo & Rating Ring */}
       <div className="relative w-full aspect-video bg-[#0E0E11] overflow-hidden group/preview">
-        {displayBackdropUrl ? (
+        {backdropUrl ? (
           <img
-            src={displayBackdropUrl}
+            src={backdropUrl}
             alt={title}
             draggable={false}
             decoding="async"
             onLoad={() => setImgLoaded(true)}
             style={{
-              transform: isVisiblePhase && imgLoaded ? 'scale(1.03)' : 'scale(1)',
-              opacity: imgLoaded ? 1 : 0.85,
-              transition: 'transform 700ms cubic-bezier(0.16, 1, 0.3, 1), opacity 350ms ease-out',
+              transform: isVisiblePhase && imgLoaded && !reducedMotion ? 'scale(1.03)' : 'scale(1)',
+              opacity: 1,
+              transition: reducedMotion
+                ? 'none'
+                : isVisiblePhase
+                ? 'transform 520ms cubic-bezier(0.22, 1, 0.36, 1)'
+                : `transform ${COLLAPSE_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`,
             }}
             className="w-full h-full object-cover"
             onError={(e) => {
-              if (hasActiveOrganicBackdrop) {
-                markOrganicBackdropFailed(item, organicBackdrop);
-                setOrganicFailed(true);
-                setOrganicBackdrop(null);
-                return;
-              }
               if (
                 fallbackUrl &&
                 (e.currentTarget as HTMLImageElement).src !== fallbackUrl
@@ -906,29 +1110,47 @@ export const TitleHoverPreviewPortal: React.FC = () => {
         {/* Top-Right Rating Ring */}
         <RatingRing value={ratingValue} corner="top-right" className="z-20" />
 
-        {/* Multi-stop cinematic vignette for seamless blend into #161618 panel */}
+        {/* Base card bottom gradient (matches RowCard seamlessly) */}
         <div
           className="pointer-events-none absolute inset-0"
           style={{
-            background: hasActiveOrganicBackdrop
-              ? 'linear-gradient(180deg, rgba(10,10,12,0.12) 0%, rgba(10,10,12,0.0) 68%, rgba(22,22,24,0.55) 90%, #161618 100%)'
-              : 'linear-gradient(180deg, rgba(10,10,12,0.28) 0%, rgba(10,10,12,0.05) 42%, rgba(22,22,24,0.72) 82%, #161618 100%)',
+            background:
+              'linear-gradient(0deg, rgba(0,0,0,0.85) 0%, rgba(0,0,0,0.2) 50%, transparent 100%)',
           }}
         />
 
-        {/* Fallback Clear Title Logo Overlay (omitted when primary organic landscape backdrop is displayed) */}
-        {!hasActiveOrganicBackdrop && logo && (
-          <div className="pointer-events-none absolute inset-x-4 bottom-3 flex items-end justify-start z-10">
+        {/* Expanded panel blend vignette smoothly crossfaded on open/close */}
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{
+            background:
+              'linear-gradient(180deg, rgba(10,10,12,0.22) 0%, rgba(10,10,12,0.04) 44%, rgba(22,22,24,0.68) 84%, #161618 100%)',
+            opacity: isVisiblePhase ? 1 : 0,
+            transition: reducedMotion
+              ? 'none'
+              : `opacity ${isVisiblePhase ? 260 : COLLAPSE_DURATION_MS}ms ease`,
+          }}
+        />
+
+        {/* Clear Title Logo Overlay — kept in the exact same bottom-center arrangement as normal cards */}
+        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-full flex flex-col justify-end items-center px-[8%] pb-[7%] z-10">
+          {activeLogo ? (
             <img
-              src={logo}
+              src={activeLogo}
               alt={title}
               draggable={false}
               decoding="async"
-              onError={() => setLogo(null)}
-              className="max-h-14 sm:max-h-[62px] max-w-[74%] object-contain object-left drop-shadow-[0_4px_14px_rgba(0,0,0,0.95)]"
+              onError={() =>
+                setLogoState({ id: renderedTarget.id, url: null })
+              }
+              className="max-h-[42%] max-w-[80%] object-contain object-center drop-shadow-[0_4px_10px_rgba(0,0,0,0.9)]"
             />
-          </div>
-        )}
+          ) : (
+            <h3 className="text-white font-bold text-base sm:text-lg drop-shadow-md text-center line-clamp-2">
+              {title}
+            </h3>
+          )}
+        </div>
 
         {/* Optional Resume Watch Progress Bar at bottom edge of artwork */}
         {hasProgress && (
@@ -946,119 +1168,138 @@ export const TitleHoverPreviewPortal: React.FC = () => {
         )}
       </div>
 
-      {/* Bottom Dark Metadata & Action Panel */}
+      {/* Connected Details Section that smoothly unfolds underneath the artwork */}
       <div
-        className="px-4 pb-4 pt-3 bg-[#161618] space-y-2.5"
         style={{
-          opacity: isVisiblePhase ? 1 : 0,
-          transform: isVisiblePhase ? 'translate3d(0, 0px, 0)' : 'translate3d(0, 8px, 0)',
-          transition: isVisiblePhase
-            ? 'transform 380ms cubic-bezier(0.16, 1, 0.3, 1) 35ms, opacity 300ms ease-out 35ms'
-            : 'transform 220ms cubic-bezier(0.32, 0, 0.15, 1), opacity 180ms ease-in',
+          display: 'grid',
+          gridTemplateRows: isVisiblePhase ? '1fr' : '0fr',
+          transition: reducedMotion
+            ? 'none'
+            : isVisiblePhase
+            ? `grid-template-rows ${EXPAND_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`
+            : `grid-template-rows ${COLLAPSE_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`,
         }}
       >
-        {/* Row 1: Operational Action Buttons Bar */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            {/* Play Button */}
-            <button
-              type="button"
-              onClick={handlePlayNow}
-              aria-label={`Play ${title}`}
-              title={
-                hasProgress && mediaType !== 'movie'
-                  ? `Resume S${watchProgress?.season || 1}:E${
-                      watchProgress?.episode || 1
-                    }`
-                  : 'Play'
-              }
-              className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white hover:bg-white/90 text-black flex items-center justify-center shadow-[0_4px_14px_rgba(255,255,255,0.25)] hover:shadow-[0_6px_20px_rgba(255,255,255,0.4)] hover:scale-105 transition-all duration-150 active:scale-95 cursor-pointer"
-            >
-              <Play className="w-4 h-4 sm:w-[18px] sm:h-[18px] fill-black text-black ml-0.5" />
-            </button>
-
-            {/* Add to Library Button */}
-            <button
-              type="button"
-              onClick={handleToggleLibrary}
-              aria-label={inLib ? 'Remove from My List' : 'Add to My List'}
-              title={inLib ? 'Remove from My List' : 'Add to My List'}
-              className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full border-[1.75px] flex items-center justify-center transition-all duration-150 hover:scale-105 active:scale-95 cursor-pointer ${
-                inLib
-                  ? 'bg-white/15 border-white text-white shadow-[0_0_12px_rgba(255,255,255,0.2)]'
-                  : 'bg-[#232327]/90 border-white/45 hover:border-white hover:bg-white/10 text-white/90 hover:text-white'
-              }`}
-            >
-              {inLib ? (
-                <Check className="w-4 h-4 sm:w-[18px] sm:h-[18px] stroke-[2.5]" />
-              ) : (
-                <Plus className="w-4 h-4 sm:w-[18px] sm:h-[18px] stroke-[2.2]" />
-              )}
-            </button>
-
-            {/* Like Button */}
-            <button
-              type="button"
-              onClick={handleToggleLike}
-              aria-label={liked ? 'Unlike' : 'Like'}
-              title={liked ? 'Rated: Like' : 'I like this'}
-              className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full border-[1.75px] flex items-center justify-center transition-all duration-150 hover:scale-105 active:scale-95 cursor-pointer ${
-                liked
-                  ? 'bg-white/15 border-white text-white shadow-[0_0_12px_rgba(255,255,255,0.2)]'
-                  : 'bg-[#232327]/90 border-white/45 hover:border-white hover:bg-white/10 text-white/90 hover:text-white'
-              }`}
-            >
-              <ThumbsUp
-                className={`w-4 h-4 sm:w-[17px] sm:h-[17px] ${
-                  liked ? 'fill-white text-white' : 'stroke-[2]'
-                }`}
-              />
-            </button>
-          </div>
-
-          {/* More Info / Details Chevron Button */}
-          <button
-            type="button"
-            onClick={handleOpenDetails}
-            aria-label={`More info about ${title}`}
-            title="Episodes & Info"
-            className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#232327]/90 border-[1.75px] border-white/45 hover:border-white hover:bg-white/10 text-white/90 hover:text-white flex items-center justify-center transition-all duration-150 hover:scale-105 active:scale-95 cursor-pointer"
+        <div className="overflow-hidden">
+          <div
+            className="px-4 pb-4 pt-3 bg-[#161618] space-y-2.5"
+            style={{
+              opacity: isVisiblePhase ? 1 : 0,
+              transform:
+                isVisiblePhase || reducedMotion
+                  ? 'translate3d(0, 0px, 0)'
+                  : 'translate3d(0, -8px, 0)',
+              transition: reducedMotion
+                ? 'opacity 140ms ease-out'
+                : isVisiblePhase
+                ? 'transform 340ms cubic-bezier(0.22, 1, 0.36, 1) 30ms, opacity 260ms ease-out 30ms'
+                : `transform ${Math.round(COLLAPSE_DURATION_MS * 0.75)}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${Math.round(COLLAPSE_DURATION_MS * 0.65)}ms ease-out`,
+            }}
           >
-            <ChevronDown className="w-4 h-4 sm:w-[18px] sm:h-[18px] stroke-[2.2]" />
-          </button>
-        </div>
+            {/* Row 1: Operational Action Buttons Bar */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                {/* Play Button */}
+                <button
+                  type="button"
+                  onClick={handlePlayNow}
+                  aria-label={`Play ${title}`}
+                  title={
+                    hasProgress && mediaType !== 'movie'
+                      ? `Resume S${watchProgress?.season || 1}:E${
+                          watchProgress?.episode || 1
+                        }`
+                      : 'Play'
+                  }
+                  className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-white hover:bg-white/90 text-black flex items-center justify-center shadow-[0_4px_14px_rgba(255,255,255,0.25)] hover:shadow-[0_6px_20px_rgba(255,255,255,0.4)] hover:scale-105 transition-all duration-150 active:scale-95 cursor-pointer"
+                >
+                  <Play className="w-4 h-4 sm:w-[18px] sm:h-[18px] fill-black text-black ml-0.5" />
+                </button>
 
-        {/* Row 2: Title Name directly below the buttons */}
-        <h3
-          className="text-white font-bold text-[15px] sm:text-[16px] tracking-tight leading-snug truncate pt-0.5"
-          title={title}
-        >
-          {title}
-        </h3>
+                {/* Add to Library Button */}
+                <button
+                  type="button"
+                  onClick={handleToggleLibrary}
+                  aria-label={inLib ? 'Remove from My List' : 'Add to My List'}
+                  title={inLib ? 'Remove from My List' : 'Add to My List'}
+                  className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full border-[1.75px] flex items-center justify-center transition-all duration-150 hover:scale-105 active:scale-95 cursor-pointer ${
+                    inLib
+                      ? 'bg-white/15 border-white text-white shadow-[0_0_12px_rgba(255,255,255,0.2)]'
+                      : 'bg-[#232327]/90 border-white/45 hover:border-white hover:bg-white/10 text-white/90 hover:text-white'
+                  }`}
+                >
+                  {inLib ? (
+                    <Check className="w-4 h-4 sm:w-[18px] sm:h-[18px] stroke-[2.5]" />
+                  ) : (
+                    <Plus className="w-4 h-4 sm:w-[18px] sm:h-[18px] stroke-[2.2]" />
+                  )}
+                </button>
 
-        {/* Row 3: Media Type, Maturity Rating Box, Seasons/Runtime, and HD Badge */}
-        <div className="flex flex-wrap items-center gap-2 text-xs sm:text-[13px] font-medium text-white/80">
-          <span className="text-white/85">{typeLabel}</span>
-          <span className="border border-white/45 bg-white/[0.04] px-1.5 py-[2px] text-[11px] font-semibold text-white/90 leading-none tracking-wide rounded-[2px]">
-            {maturityBadge}
-          </span>
-          <span className="text-white/80">{durationOrSeasons}</span>
-          <span className="border border-white/40 bg-white/[0.03] px-1.5 py-[1px] text-[9px] font-bold uppercase tracking-wider text-white/85 leading-none rounded-[3px]">
-            HD
-          </span>
-        </div>
+                {/* Like Button */}
+                <button
+                  type="button"
+                  onClick={handleToggleLike}
+                  aria-label={liked ? 'Unlike' : 'Like'}
+                  title={liked ? 'Rated: Like' : 'I like this'}
+                  className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full border-[1.75px] flex items-center justify-center transition-all duration-150 hover:scale-105 active:scale-95 cursor-pointer ${
+                    liked
+                      ? 'bg-white/15 border-white text-white shadow-[0_0_12px_rgba(255,255,255,0.2)]'
+                      : 'bg-[#232327]/90 border-white/45 hover:border-white hover:bg-white/10 text-white/90 hover:text-white'
+                  }`}
+                >
+                  <ThumbsUp
+                    className={`w-4 h-4 sm:w-[17px] sm:h-[17px] ${
+                      liked ? 'fill-white text-white' : 'stroke-[2]'
+                    }`}
+                  />
+                </button>
+              </div>
 
-        {/* Row 4: Bullet-separated Genres */}
-        {genres.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 text-xs sm:text-[13px] font-medium text-white/90 line-clamp-1">
-            {genres.map((genre, idx) => (
-              <React.Fragment key={genre}>
-                {idx > 0 && <span className="text-white/40 select-none">•</span>}
-                <span>{genre}</span>
-              </React.Fragment>
-            ))}
+              {/* More Info / Details Chevron Button */}
+              <button
+                type="button"
+                onClick={handleOpenDetails}
+                aria-label={`More info about ${title}`}
+                title="Episodes & Info"
+                className="w-9 h-9 sm:w-10 sm:h-10 rounded-full bg-[#232327]/90 border-[1.75px] border-white/45 hover:border-white hover:bg-white/10 text-white/90 hover:text-white flex items-center justify-center transition-all duration-150 hover:scale-105 active:scale-95 cursor-pointer"
+              >
+                <ChevronDown className="w-4 h-4 sm:w-[18px] sm:h-[18px] stroke-[2.2]" />
+              </button>
+            </div>
+
+            {/* Row 2: Title Name directly below the buttons */}
+            <h3
+              className="text-white font-bold text-[15px] sm:text-[16px] tracking-tight leading-snug truncate pt-0.5"
+              title={title}
+            >
+              {title}
+            </h3>
+
+            {/* Row 3: Media Type, Maturity Rating Box, Seasons/Runtime, and HD Badge */}
+            <div className="flex flex-wrap items-center gap-2 text-xs sm:text-[13px] font-medium text-white/80">
+              <span className="text-white/85">{typeLabel}</span>
+              <span className="border border-white/45 bg-white/[0.04] px-1.5 py-[2px] text-[11px] font-semibold text-white/90 leading-none tracking-wide rounded-[2px]">
+                {maturityBadge}
+              </span>
+              <span className="text-white/80">{durationOrSeasons}</span>
+              <span className="border border-white/40 bg-white/[0.03] px-1.5 py-[1px] text-[9px] font-bold uppercase tracking-wider text-white/85 leading-none rounded-[3px]">
+                HD
+              </span>
+            </div>
+
+            {/* Row 4: Bullet-separated Genres */}
+            {genres.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 text-xs sm:text-[13px] font-medium text-white/90 line-clamp-1">
+                {genres.map((genre, idx) => (
+                  <React.Fragment key={genre}>
+                    {idx > 0 && <span className="text-white/40 select-none">•</span>}
+                    <span>{genre}</span>
+                  </React.Fragment>
+                ))}
+              </div>
+            )}
           </div>
-        )}
+        </div>
       </div>
     </div>,
     document.body

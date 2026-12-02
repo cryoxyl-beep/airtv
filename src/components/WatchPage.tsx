@@ -1,11 +1,12 @@
 import React, { useEffect, useState, useRef, useCallback } from 'react';
 import { IMAGE_BASE_URL, resolveLogo, getCachedLogo, fetchTrailer } from '../api/tmdb';
-import { Play, Volume2, VolumeX, RotateCcw, Layers } from 'lucide-react';
+import { Play, Volume2, VolumeX, RotateCcw, Layers, Library } from 'lucide-react';
 import {
   getVideoMutedPreference,
   setVideoMutedPreference,
 } from '../utils/preferences';
 import { getAnimeNameAndSeason } from '../api/animeRelations';
+import type { AnimeFranchiseGroup } from '../api/animeFranchise';
 
 interface WatchPageProps {
   item: any;
@@ -13,12 +14,14 @@ interface WatchPageProps {
   seasonNumber?: number;
   episodeNumber?: number;
   seasonData?: any;
+  franchiseGroup?: AnimeFranchiseGroup | null;
   hasProgress?: boolean;
   progressPercent?: number;
   isPopoverOpen?: boolean;
   onPlay?: () => void;
   onPlayFromBeginning?: () => void;
   onOpenMoreEpisodes?: () => void;
+  onOpenFranchiseBrowser?: () => void;
 }
 
 function resolveMaturityRating(item: any, type: 'movie' | 'tv' | 'anime'): string {
@@ -63,12 +66,14 @@ export default function WatchPage({
   seasonNumber = 1,
   episodeNumber = 1,
   seasonData,
+  franchiseGroup,
   hasProgress = false,
   progressPercent = 0.35,
   isPopoverOpen = false,
   onPlay,
   onPlayFromBeginning,
   onOpenMoreEpisodes,
+  onOpenFranchiseBrowser,
 }: WatchPageProps) {
   const [logoUrl, setLogoUrl] = useState<string | null>(
     () => getCachedLogo(item) || item?.logo_path || null
@@ -502,6 +507,23 @@ export default function WatchPage({
                 <span>More Episodes</span>
               </button>
             )}
+
+            {/* Extras Browser Action (Shown for Anime with Specials, Spin-offs, Side Stories, or Related Entries) */}
+            {type === 'anime' &&
+              franchiseGroup &&
+              ((franchiseGroup.categories.specials?.length || 0) +
+                (franchiseGroup.categories.sideStories?.length || 0) +
+                (franchiseGroup.categories.spinOffs?.length || 0) +
+                (franchiseGroup.categories.relatedEntries?.length || 0) >
+                0) && (
+                <button
+                  onClick={() => onOpenFranchiseBrowser && onOpenFranchiseBrowser()}
+                  className="w-full px-4 py-2.5 rounded-full text-white/85 hover:text-white hover:bg-white/10 transition-all flex items-center gap-3 text-sm md:text-[15px] font-medium"
+                >
+                  <Library className="w-4 h-4 md:w-5 md:h-5 text-white/80 shrink-0" />
+                  <span>Extras</span>
+                </button>
+              )}
           </div>
         </div>
       </div>

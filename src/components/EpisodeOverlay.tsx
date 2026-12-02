@@ -1,5 +1,6 @@
 import React, { useRef, useEffect } from 'react';
 import { IMAGE_BASE_URL_W500 } from '../api/tmdb';
+import SeasonSelector from './SeasonSelector';
 
 interface EpisodeOverlayProps {
   type: 'tv' | 'anime';
@@ -71,6 +72,10 @@ export default function EpisodeOverlay({ type, data, seasonData, currentSeason, 
   };
 
   const episodes = seasonData?.episodes || [];
+  const availableSeasons =
+    type === 'tv'
+      ? (data?.seasons || []).filter((s: any) => s.season_number > 0)
+      : data?.animeGroup?.seasons || [];
 
   // Auto-scroll to active episode on mount
   useEffect(() => {
@@ -100,6 +105,13 @@ export default function EpisodeOverlay({ type, data, seasonData, currentSeason, 
           <div className="flex items-end justify-between border-b border-white/10 pb-4">
             <div className="flex items-center gap-4 md:gap-6 flex-wrap">
               <h2 className="text-2xl font-bold text-white drop-shadow-md">Episodes</h2>
+              {availableSeasons.length > 0 && (
+                <SeasonSelector
+                  seasons={availableSeasons}
+                  currentSeason={type === 'anime' ? Number(id || currentSeason) : currentSeason}
+                  onSeasonChange={onSeasonChange}
+                />
+              )}
               <div className="text-white/60 font-medium text-sm bg-white/5 px-4 py-1.5 rounded-full border border-white/5 shadow-sm">
                 {episodes.length} Episodes
               </div>

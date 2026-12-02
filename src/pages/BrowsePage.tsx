@@ -336,9 +336,13 @@ function GridCard({ item, index }: { item: any; index: number }) {
 
   return (
     <div
+      tabIndex={0}
+      data-card-transforming={hoverPreview.isTransforming ? 'true' : 'false'}
       onMouseEnter={hoverPreview.onMouseEnter}
       onMouseLeave={hoverPreview.onMouseLeave}
       onMouseDown={hoverPreview.onMouseDown}
+      onFocus={hoverPreview.onFocus}
+      onBlur={hoverPreview.onBlur}
       onClick={() => {
         if (item.source === 'anilist') {
           navigate(`/anime/${item.id}`, { state: { item } });
@@ -351,12 +355,16 @@ function GridCard({ item, index }: { item: any; index: number }) {
           }
         }
       }}
-      className="relative z-10 flex-shrink-0 cursor-pointer flex flex-col group transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] hover:z-50 hover:scale-105"
+      className="relative z-10 flex-shrink-0 cursor-pointer flex flex-col group transition-all duration-300 ease-out hover:z-50 focus:outline-none"
     >
-      {/* Portrait Poster Container with Homepage/Search Hover Animation & Glow */}
+      {/* Portrait Poster Container */}
       <div
         ref={frameRef}
-        className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/20 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.8),0_0_25px_rgba(255,255,255,0.15)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 aspect-[2/3] w-full"
+        style={{
+          opacity: hoverPreview.isTransforming ? 0 : 1,
+          transition: hoverPreview.isTransforming ? 'opacity 60ms linear' : 'opacity 140ms ease-out',
+        }}
+        className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/25 group-focus-visible:border-white/40 z-20 aspect-[2/3] w-full"
       >
         {!imgFailed && posterUrl ? (
           <img
@@ -366,7 +374,7 @@ function GridCard({ item, index }: { item: any; index: number }) {
             decoding="async"
             referrerPolicy="no-referrer"
             draggable={false}
-            className="w-full h-full object-cover transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] group-hover:scale-105 group-hover:brightness-105"
+            className="w-full h-full object-cover transition-transform duration-300 ease-out"
             onError={(e) => {
               if (backupUrl && (e.currentTarget as HTMLImageElement).src !== backupUrl) {
                 (e.currentTarget as HTMLImageElement).src = backupUrl;
@@ -385,7 +393,13 @@ function GridCard({ item, index }: { item: any; index: number }) {
       </div>
 
       {/* Clean Title Only below portrait poster */}
-      <div className="pt-2.5 px-0.5">
+      <div
+        className="pt-2.5 px-0.5"
+        style={{
+          opacity: hoverPreview.isTransforming ? 0 : 1,
+          transition: 'opacity 120ms ease-out',
+        }}
+      >
         <h3 className="text-sm font-bold text-white truncate group-hover:text-white transition-colors" title={title}>
           {title}
         </h3>

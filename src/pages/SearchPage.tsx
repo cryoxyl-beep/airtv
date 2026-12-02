@@ -5,7 +5,12 @@ import {
   X,
 } from 'lucide-react';
 import { searchMovies, searchTV, fetchTrending, IMAGE_BASE_URL_W500 } from '../api/tmdb';
-import { searchAnime, fetchTrendingAnime } from '../api/anilist';
+import {
+  searchAnime,
+  fetchTrendingAnime,
+  groupAnimeSearchResults,
+  resolveAnimeSearchPoster,
+} from '../api/anilist';
 import { SkeletonGrid } from '../components/MiyoroSkeletons';
 import EmptyState from '../components/MiyoroEmptyStates';
 import { LoadingButton } from '../components/MiyoroSpinner';
@@ -133,6 +138,8 @@ export default function SearchPage() {
 
   // Fetch search results when query or filter changes (category is mandatory)
   useEffect(() => {
+    let cancelled = false;
+
     const fetchResults = async () => {
       if (!filter || !query.trim()) {
         setResults([]);
@@ -146,23 +153,44 @@ export default function SearchPage() {
       try {
         if (filter === 'movies') {
           const data = await searchMovies(query);
-          setResults(data.results || []);
+          if (!cancelled) setResults(data.results || []);
         } else if (filter === 'series') {
           const data = await searchTV(query);
-          setResults(data.results || []);
+          if (!cancelled) setResults(data.results || []);
         } else if (filter === 'anime') {
           const data = await searchAnime(query);
+          if (cancelled) return;
           setResults(data.results || []);
+          setLoading(false);
+
+          // Progressive multi-hop franchise consolidation without blocking initial search render
+          if (
+            Array.isArray(data.needsAsyncRootResolutionIds) &&
+            data.needsAsyncRootResolutionIds.length > 0 &&
+            Array.isArray(data.rawResults)
+          ) {
+            groupAnimeSearchResults(data.rawResults)
+              .then((grouped) => {
+                if (!cancelled && Array.isArray(grouped)) {
+                  setResults(grouped);
+                }
+              })
+              .catch(() => {});
+          }
+          return;
         }
       } catch (e) {
         console.error('Search failed', e);
-        setSearchError(true);
+        if (!cancelled) setSearchError(true);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     };
 
     fetchResults();
+    return () => {
+      cancelled = true;
+    };
   }, [query, filter]);
 
   // Debounced input change for instant search with skeleton feedback
@@ -198,6 +226,17 @@ export default function SearchPage() {
       } else if (filter === 'anime') {
         const data = await searchAnime(query);
         setResults(data.results || []);
+        if (
+          Array.isArray(data.needsAsyncRootResolutionIds) &&
+          data.needsAsyncRootResolutionIds.length > 0 &&
+          Array.isArray(data.rawResults)
+        ) {
+          groupAnimeSearchResults(data.rawResults)
+            .then((grouped) => {
+              if (Array.isArray(grouped)) setResults(grouped);
+            })
+            .catch(() => {});
+        }
       }
     } catch (e) {
       setSearchError(true);
@@ -257,25 +296,11 @@ export default function SearchPage() {
     }
   };
 
-  // Helper to extract poster, title, rating for each portrait card
+  // Helper to extract poster, title, rating for each portrait card.
+  // Part C: Anime cards strictly use AniList-native portrait cover artwork (extraLarge -> large -> medium)
+  // and NEVER use TMDB posters. Movie & TV cards continue using TMDB posters.
   const getCardDetails = (item: any) => {
-    const posterUrl = item.poster_path
-      ? item.poster_path.startsWith('http')
-        ? item.poster_path
-        : `${IMAGE_BASE_URL_W500}${item.poster_path}`
-      : item.coverImage?.extraLarge ||
-        item.coverImage?.large ||
-        (item.backdrop_path?.startsWith('http')
-          ? item.backdrop_path
-          : item.backdrop_path
-          ? `${IMAGE_BASE_URL_W500}${item.backdrop_path}`
-          : '/nyan-cat.gif');
-
-    const backupUrl = item.backdrop_path
-      ? item.backdrop_path.startsWith('http')
-        ? item.backdrop_path
-        : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`
-      : undefined;
+    const isAnime = item?.source === 'anilist' || item?.media_type === 'anime';
 
     const title =
       item.title ||
@@ -292,7 +317,46 @@ export default function SearchPage() {
 
     const rating = rawRating > 0 ? rawRating : null;
 
-    return { posterUrl, backupUrl, title, rating };
+    if (isAnime) {
+      const anilistPosterUrl = resolveAnimeSearchPoster(item);
+      const franchiseSeasons =
+        typeof item?.franchiseGroup?.mainSeasonCount === 'number'
+          ? item.franchiseGroup.mainSeasonCount
+          : null;
+      return {
+        posterUrl: anilistPosterUrl,
+        backupUrl: undefined,
+        title,
+        rating,
+        isAnime: true,
+        franchiseSeasons,
+      };
+    }
+
+    const posterUrl = item.poster_path
+      ? item.poster_path.startsWith('http')
+        ? item.poster_path
+        : `${IMAGE_BASE_URL_W500}${item.poster_path}`
+      : item.backdrop_path
+      ? item.backdrop_path.startsWith('http')
+        ? item.backdrop_path
+        : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`
+      : null;
+
+    const backupUrl = item.backdrop_path
+      ? item.backdrop_path.startsWith('http')
+        ? item.backdrop_path
+        : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`
+      : undefined;
+
+    return {
+      posterUrl,
+      backupUrl,
+      title,
+      rating,
+      isAnime: false,
+      franchiseSeasons: null,
+    };
   };
 
   // Filter trending items when no search query is active
@@ -505,43 +569,91 @@ function SearchPosterCard({
 }: {
   item: any;
   index: number;
-  details: { posterUrl: string; backupUrl?: string; title: string; rating: number | null };
+  details: {
+    posterUrl: string | null;
+    backupUrl?: string;
+    title: string;
+    rating: number | null;
+    isAnime: boolean;
+    franchiseSeasons?: number | null;
+  };
   onClick: () => void;
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const hoverPreview = useTitleHoverPreview(item, frameRef);
-  const { posterUrl, backupUrl, title, rating } = details;
+  const { posterUrl, backupUrl, title, rating, isAnime, franchiseSeasons } = details;
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [posterUrl]);
 
   return (
     <div
+      tabIndex={0}
+      data-card-transforming={hoverPreview.isTransforming ? 'true' : 'false'}
       onMouseEnter={hoverPreview.onMouseEnter}
       onMouseLeave={hoverPreview.onMouseLeave}
       onMouseDown={hoverPreview.onMouseDown}
+      onFocus={hoverPreview.onFocus}
+      onBlur={hoverPreview.onBlur}
       onClick={onClick}
-      className="relative z-10 flex-shrink-0 cursor-pointer flex flex-col group transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] hover:z-50 hover:scale-105"
+      className="relative z-10 flex-shrink-0 cursor-pointer flex flex-col group transition-all duration-300 ease-out hover:z-50 focus:outline-none"
     >
-      {/* Portrait Poster Container with Homepage Poster Hover Animation & Glow */}
+      {/* Portrait Poster Container */}
       <div
         ref={frameRef}
-        className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/20 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.8),0_0_25px_rgba(255,255,255,0.15)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 aspect-[2/3] w-full"
+        style={{
+          opacity: hoverPreview.isTransforming ? 0 : 1,
+          transition: hoverPreview.isTransforming ? 'opacity 60ms linear' : 'opacity 140ms ease-out',
+        }}
+        className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/25 group-focus-visible:border-white/40 z-20 aspect-[2/3] w-full"
       >
-        <img
-          src={posterUrl}
-          alt={title}
-          loading={index < 7 ? 'eager' : 'lazy'}
-          decoding="async"
-          className="w-full h-full object-cover transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] group-hover:scale-105 group-hover:brightness-105"
-          onError={(e) => {
-            if (backupUrl && (e.currentTarget as HTMLImageElement).src !== backupUrl) {
-              (e.currentTarget as HTMLImageElement).src = backupUrl;
-            }
-          }}
-        />
+        {posterUrl && !imgFailed ? (
+          <img
+            src={posterUrl}
+            alt={title}
+            loading={index < 7 ? 'eager' : 'lazy'}
+            decoding="async"
+            className="w-full h-full object-cover transition-transform duration-300 ease-out"
+            onError={(e) => {
+              if (!isAnime && backupUrl && (e.currentTarget as HTMLImageElement).src !== backupUrl) {
+                (e.currentTarget as HTMLImageElement).src = backupUrl;
+              } else {
+                setImgFailed(true);
+              }
+            }}
+          />
+        ) : (
+          <div className="w-full h-full bg-gradient-to-br from-[#1C1D24] via-[#131419] to-[#0B0C0F] flex flex-col items-center justify-center p-4 text-center">
+            <span className="text-xs font-bold uppercase tracking-widest text-white/35 mb-1.5">
+              {isAnime ? 'Anime' : 'Poster'}
+            </span>
+            <span className="text-sm font-bold text-white/75 line-clamp-3 leading-snug">
+              {title}
+            </span>
+          </div>
+        )}
+
         <RatingRing value={rating} corner="top-right" className="z-30" />
+
+        {isAnime && franchiseSeasons && franchiseSeasons > 1 && (
+          <div className="pointer-events-none absolute bottom-2.5 left-2.5 z-30">
+            <span className="px-2 py-0.5 rounded-md bg-black/80 border border-white/20 backdrop-blur-md text-[10px] font-bold tracking-wide text-white/95 shadow-md">
+              {franchiseSeasons} Seasons
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Clean Title Only underneath poster */}
-      <div className="pt-2.5 px-0.5">
+      <div
+        className="pt-2.5 px-0.5"
+        style={{
+          opacity: hoverPreview.isTransforming ? 0 : 1,
+          transition: 'opacity 120ms ease-out',
+        }}
+      >
         <h3
           className="text-sm font-bold text-white truncate group-hover:text-white transition-colors"
           title={title}

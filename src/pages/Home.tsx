@@ -413,7 +413,7 @@ const LazyRail = React.memo(function LazyRail({ title, railKey, isTop10 = false,
         </LandscapeSkeletonSection>
       ) : (
         <LandscapeSkeletonSection>
-          <LandscapeSkeletonRow count={6} cardWidth={300} gap={16} />
+          <LandscapeSkeletonRow count={6} cardWidth={250} gap={12} />
         </LandscapeSkeletonSection>
       )}
     </div>

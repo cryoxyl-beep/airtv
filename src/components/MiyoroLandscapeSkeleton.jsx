@@ -10,7 +10,7 @@
  * Props: cardWidth (row), minWidth (grid), gap, text={false} to hide the text lines.
  */
 const css = `.ls{position:relative;min-width:0}
-.ls-thumb{position:relative;overflow:hidden;aspect-ratio:16/9;border-radius:10px;background:linear-gradient(100deg,rgba(128,128,128,.14) 30%,rgba(128,128,128,.27) 50%,rgba(128,128,128,.14) 70%);background-size:300% 100%;animation:ls-shimmer 1.8s linear infinite}
+.ls-thumb{position:relative;overflow:hidden;aspect-ratio:16/9;border-radius:12px;background:linear-gradient(100deg,rgba(128,128,128,.14) 30%,rgba(128,128,128,.27) 50%,rgba(128,128,128,.14) 70%);background-size:300% 100%;animation:ls-shimmer 1.8s linear infinite}
 .ls-mark{position:absolute;left:50%;top:38%;width:15%;min-width:32px;max-width:70px;color:currentColor;transform:translate(-50%,-50%);opacity:.2;animation:ls-pulse 2.2s ease-in-out infinite}
 .ls-mark svg{display:block;width:100%;height:auto}
 .ls-logo{position:absolute;left:0;right:0;bottom:12%;display:flex;flex-direction:column;align-items:center;gap:7px}

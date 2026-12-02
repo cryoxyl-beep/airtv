@@ -13,6 +13,7 @@ export type AnilistOperationName =
   | 'trending'
   | 'newlyAdded'
   | 'details'
+  | 'relations'
   | 'byGenre'
   | 'byTag'
   | 'topRated'
@@ -86,15 +87,60 @@ export function buildAnilistCacheControlHeader(
 }
 
 /**
+ * Focused AniList relation-graph selection set used for franchise traversal.
+ */
+export const ANILIST_RELATIONS_FIELDS = `
+  id
+  type
+  format
+  title { romaji english native }
+  description
+  coverImage { extraLarge large medium color }
+  bannerImage
+  averageScore
+  season
+  seasonYear
+  startDate { year month day }
+  status
+  episodes
+  genres
+  relations {
+    edges {
+      relationType(version: 2)
+      node {
+        id
+        type
+        format
+        title { romaji english native }
+        description
+        coverImage { extraLarge large medium color }
+        bannerImage
+        averageScore
+        season
+        seasonYear
+        startDate { year month day }
+        status
+        episodes
+        genres
+      }
+    }
+  }
+`.trim();
+
+/**
  * Exact AniList Media selection set used across all Miyoro anime queries.
  */
 export const ANILIST_MEDIA_FIELDS = `
   id
+  type
+  format
   title { romaji english native }
   description
-  coverImage { extraLarge large color }
+  coverImage { extraLarge large medium color }
   bannerImage
   averageScore
+  season
+  seasonYear
   startDate { year month day }
   status
   episodes
@@ -102,12 +148,22 @@ export const ANILIST_MEDIA_FIELDS = `
   trailer { id site }
   relations {
     edges {
-      relationType
+      relationType(version: 2)
       node {
         id
         type
         format
-        title { romaji english }
+        title { romaji english native }
+        description
+        coverImage { extraLarge large medium color }
+        bannerImage
+        averageScore
+        season
+        seasonYear
+        startDate { year month day }
+        status
+        episodes
+        genres
       }
     }
   }
@@ -170,6 +226,20 @@ const ANILIST_OPERATION_SPECS: Record<AnilistOperationName, OperationSpec> = {
       query ($id: Int) {
         Media (id: $id, type: ANIME) {
           ${ANILIST_MEDIA_FIELDS}
+        }
+      }
+    `.trim(),
+    allowedVariables: ['id'],
+    requiredVariables: ['id'],
+    defaults: {},
+  },
+  relations: {
+    operation: 'relations',
+    cacheCategory: 'details',
+    query: `
+      query ($id: Int) {
+        Media (id: $id, type: ANIME) {
+          ${ANILIST_RELATIONS_FIELDS}
         }
       }
     `.trim(),

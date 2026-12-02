@@ -1,19 +1,35 @@
 import React, { useRef, useState, useEffect, useLayoutEffect, useMemo, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
-import {
-  IMAGE_BASE_URL_W500,
-  resolveLogo,
-  getCachedLogo,
-  getCachedOrganicBackdrop,
-  resolveOrganicBackdrop,
-  markOrganicBackdropFailed,
-  fetchDetails,
-} from '../api/tmdb';
+import { IMAGE_BASE_URL_W500, resolveLogo, getCachedLogo, fetchDetails } from '../api/tmdb';
 import { buildAnimeEpisodeList } from '../api/animeResolver';
 import { dedupeItems } from '../utils/dedupe';
 import RatingRing from './MiyoroRatingRing';
+import { RankedItem } from './MiyoroRankNumbers';
 import { useTitleHoverPreview } from './TitleHoverPreview';
+
+function useResponsivePosterWidth() {
+  const [posterWidth, setPosterWidth] = useState<number>(() => {
+    if (typeof window === 'undefined') return 195;
+    const vw = window.innerWidth;
+    if (vw >= 1024) return 195;
+    if (vw >= 768) return 175;
+    if (vw >= 640) return 155;
+    return 135;
+  });
+
+  useEffect(() => {
+    const handleResize = () => {
+      const vw = window.innerWidth;
+      const next = vw >= 1024 ? 195 : vw >= 768 ? 175 : vw >= 640 ? 155 : 135;
+      setPosterWidth((prev) => (prev !== next ? next : prev));
+    };
+    window.addEventListener('resize', handleResize, { passive: true });
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  return posterWidth;
+}
 
 interface RowProps {
   title: string;
@@ -59,10 +75,7 @@ const unobserveElement = (element: Element) => {
 const rowScrollPositions = new Map<string, number>();
 
 export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; isGridCard?: boolean; hideTitleWithLogo?: boolean }> = React.memo(({ item, isTop10 = false, index, isGridCard = false, hideTitleWithLogo = false }) => {
-  const initialOrganicBackdrop = isTop10 ? null : (getCachedOrganicBackdrop(item) ?? null);
   const initialLogo = isTop10 ? null : getCachedLogo(item);
-  const [organicBackdrop, setOrganicBackdrop] = useState<string | null>(initialOrganicBackdrop);
-  const [organicFailed, setOrganicFailed] = useState(false);
   const [logo, setLogo] = useState<string | null>(initialLogo);
   const [loadingLogo, setLoadingLogo] = useState(!initialLogo && !isTop10);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -71,9 +84,10 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
   const [isHovered, setIsHovered] = useState(false);
   const navigate = useNavigate();
   const hoverPreview = useTitleHoverPreview(item, frameRef);
+  const top10PosterWidth = useResponsivePosterWidth();
 
   useEffect(() => {
-    if (isTop10 || isVisible) return;
+    if (isTop10 || isVisible || logo) return;
     const el = cardRef.current;
     if (el) {
       observeElement(el, () => {
@@ -85,33 +99,7 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
         unobserveElement(el);
       }
     };
-  }, [isTop10, isVisible]);
-
-  useEffect(() => {
-    if (isTop10) return;
-    setOrganicFailed(false);
-    const cachedOrganic = getCachedOrganicBackdrop(item);
-    if (cachedOrganic !== undefined) {
-      setOrganicBackdrop(cachedOrganic);
-      return;
-    }
-
-    if (!isVisible) return;
-
-    let mounted = true;
-    resolveOrganicBackdrop(item)
-      .then((foundBackdrop) => {
-        if (!mounted) return;
-        setOrganicBackdrop(foundBackdrop);
-      })
-      .catch(() => {
-        if (mounted) setOrganicBackdrop(null);
-      });
-
-    return () => {
-      mounted = false;
-    };
-  }, [item, isVisible, isTop10]);
+  }, [isTop10, isVisible, logo]);
 
   useEffect(() => {
     if (isTop10) return;
@@ -168,105 +156,116 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
     ? (item.backdrop_path.startsWith('http') ? item.backdrop_path : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`)
     : posterImg;
 
-  const hasActiveOrganicBackdrop = !isTop10 && Boolean(organicBackdrop && !organicFailed);
-  const currentImg = isTop10
-    ? posterImg
-    : hasActiveOrganicBackdrop
-    ? (organicBackdrop as string)
-    : backdropImg;
+  const currentImg = isTop10 ? posterImg : backdropImg;
 
-  return (
+  const handleCardClick = () => {
+    if (item.source === 'anilist') {
+      navigate(`/anime/${item.id}`, { state: { item } });
+    } else {
+      const type = item.media_type || (item.first_air_date ? 'tv' : 'movie');
+      if (type === 'tv') {
+        navigate(`/watch/tv/${item.id}`, { state: { item } });
+      } else {
+        navigate(`/watch/movie/${item.id}`, { state: { item } });
+      }
+    }
+  };
+
+  const posterFrame = (
     <div
-      ref={cardRef}
-      className={`relative z-10 flex-shrink-0 cursor-pointer flex items-center group transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] hover:z-50 hover:scale-105 ${
-        isTop10 ? 'gap-0' : isGridCard ? 'w-full' : 'w-[300px] md:w-[400px] lg:w-[450px]'
-      }`}
+      ref={frameRef}
+      tabIndex={0}
+      data-card-transforming={hoverPreview.isTransforming ? 'true' : 'false'}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={() => {
         setIsHovered(false);
         hoverPreview.onMouseLeave();
       }}
       onMouseDown={hoverPreview.onMouseDown}
-      onClick={() => {
-        if (item.source === 'anilist') {
-          navigate(`/anime/${item.id}`, { state: { item } });
-        } else {
-          const type = item.media_type || (item.first_air_date ? 'tv' : 'movie');
-          if (type === 'tv') {
-            navigate(`/watch/tv/${item.id}`, { state: { item } });
-          } else {
-            navigate(`/watch/movie/${item.id}`, { state: { item } });
-          }
-        }
+      onFocus={hoverPreview.onFocus}
+      onBlur={hoverPreview.onBlur}
+      onClick={handleCardClick}
+      style={{
+        opacity: hoverPreview.isTransforming ? 0 : 1,
+        transition: isTop10
+          ? hoverPreview.isTransforming
+            ? 'opacity 60ms linear'
+            : 'opacity 180ms ease-out'
+          : 'none',
       }}
+      className={`relative overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] hover:border-white/25 focus-visible:border-white/40 focus:outline-none cursor-pointer z-20 ${
+        isTop10 ? 'w-full h-full rounded-lg' : 'w-full aspect-video rounded-xl'
+      }`}
     >
-      {isTop10 && (
-        <div className="flex-shrink-0 flex items-center justify-center z-10 select-none">
-          <span
-            className="text-[95px] sm:text-[115px] md:text-[130px] lg:text-[145px] font-sans font-black leading-none pointer-events-none select-none tracking-tighter transition-all duration-300"
-            style={{
-              WebkitTextStroke: isHovered ? '2px rgba(255, 255, 255, 1)' : '2px rgba(255, 255, 255, 0.4)',
-              color: isHovered ? 'white' : 'transparent',
-            }}
-          >
-            {(index + 1).toString().padStart(2, '0')}
-          </span>
+      <img
+        src={currentImg}
+        alt={item.title || item.name}
+        className="w-full h-full object-cover"
+        loading={index < 6 ? "eager" : "lazy"}
+        decoding="async"
+        draggable={false}
+      />
+
+      <RatingRing value={item.vote_average ?? item.rating ?? (item.averageScore ? item.averageScore / 10 : null)} corner="top-right" className="z-30" />
+
+      {/* Logo Overlay with subtle bottom gradient for readability (omitted on portrait Top 10 posters where artwork has embedded title) */}
+      {!isTop10 && (
+        <div className="absolute inset-x-0 bottom-0 h-full bg-gradient-to-t from-black/85 via-black/20 to-transparent flex flex-col justify-end items-center px-[8%] pb-[7%] pointer-events-none z-20">
+          {loadingLogo ? (
+            <div className="w-[58%] h-5 bg-white/20 animate-pulse rounded"></div>
+          ) : logo ? (
+            <>
+              <img
+                src={logo}
+                alt={item.title || item.name}
+                className="max-h-[42%] max-w-[80%] object-contain object-center drop-shadow-[0_4px_10px_rgba(0,0,0,0.9)]"
+                draggable={false}
+                decoding="async"
+                onError={() => {
+                  setLogo(null);
+                }}
+              />
+              {item.source === 'anilist' && !hideTitleWithLogo && (
+                <p className="text-white/80 text-[11px] font-semibold tracking-wide drop-shadow-md mt-1 text-center line-clamp-1">
+                  {item.title || item.name}
+                </p>
+              )}
+            </>
+          ) : (
+            <h3 className="text-white font-bold text-sm sm:text-base drop-shadow-md text-center line-clamp-2">
+              {item.title || item.name}
+            </h3>
+          )}
         </div>
       )}
+    </div>
+  );
 
-      <div
-        ref={frameRef}
-        className={`relative rounded-md overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/20 group-hover:shadow-[0_8px_30px_rgb(0,0,0,0.8),0_0_25px_rgba(255,255,255,0.15)] transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] z-20 ${isTop10 ? 'w-[130px] sm:w-[155px] md:w-[175px] lg:w-[195px] aspect-[2/3] -ml-3 sm:-ml-4 md:-ml-6' : 'w-full aspect-video'}`}
-      >
-        <img
-          src={currentImg}
-          alt={item.title || item.name}
-          className="w-full h-full object-cover transition-all duration-300 ease-[cubic-bezier(0.25,1,0.5,1.2)] group-hover:scale-105 group-hover:brightness-105"
-          loading={index < 4 ? "eager" : "lazy"}
-          decoding="async"
-          draggable={false}
-          onError={() => {
-            if (hasActiveOrganicBackdrop) {
-              markOrganicBackdropFailed(item, organicBackdrop);
-              setOrganicFailed(true);
-              setOrganicBackdrop(null);
-            }
-          }}
-        />
-
-        <RatingRing value={item.vote_average ?? item.rating ?? (item.averageScore ? item.averageScore / 10 : null)} corner="top-right" className="z-30" />
-
-        {/* Fallback HD Clear-Logo Overlay with subtle bottom gradient (shown only when organic landscape backdrop is unavailable or failed to load) */}
-        {!isTop10 && !hasActiveOrganicBackdrop && (
-          <div className="absolute inset-x-0 bottom-0 h-full bg-gradient-to-t from-black/90 via-black/20 to-transparent flex flex-col justify-end items-center p-4 pointer-events-none z-20">
-            {loadingLogo ? (
-              <div className="w-[60%] h-6 bg-white/20 animate-pulse rounded"></div>
-            ) : logo ? (
-              <>
-                <img
-                  src={logo}
-                  alt={item.title || item.name}
-                  className="max-h-16 md:max-h-[72px] max-w-[84%] object-contain drop-shadow-[0_4px_8px_rgba(0,0,0,0.85)]"
-                  draggable={false}
-                  decoding="async"
-                  onError={() => {
-                    setLogo(null);
-                  }}
-                />
-                {item.source === 'anilist' && !hideTitleWithLogo && (
-                  <p className="text-white/80 text-[11px] font-semibold tracking-wide drop-shadow-md mt-1.5 text-center line-clamp-1">
-                    {item.title || item.name}
-                  </p>
-                )}
-              </>
-            ) : (
-              <h3 className="text-white font-bold text-lg drop-shadow-md text-center">
-                {item.title || item.name}
-              </h3>
-            )}
-          </div>
-        )}
-      </div>
+  return (
+    <div
+      ref={cardRef}
+      className={`relative flex-shrink-0 flex items-center group transition-all duration-300 ease-out ${
+        isHovered || hoverPreview.isTransforming ? 'z-50' : 'z-10'
+      } ${
+        isTop10
+          ? 'gap-0'
+          : isGridCard
+          ? 'w-full'
+          : 'w-[220px] sm:w-[240px] md:w-[clamp(210px,calc((100vw-172px)/3.2),275px)] lg:w-[clamp(215px,calc((100vw-184px)/4.2),285px)] xl:w-[clamp(215px,calc((100vw-196px)/5.2),330px)]'
+      }`}
+    >
+      {isTop10 ? (
+        <RankedItem
+          rank={index + 1}
+          posterWidth={top10PosterWidth}
+          stroke={isHovered || hoverPreview.isTransforming ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,.42)'}
+          fill={isHovered || hoverPreview.isTransforming ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,.05)'}
+        >
+          {posterFrame}
+        </RankedItem>
+      ) : (
+        posterFrame
+      )}
     </div>
   );
 });
@@ -281,12 +280,14 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
   const [hoveredEdge, setHoveredEdge] = useState<'left' | 'right' | null>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
+  const top10PosterWidth = useResponsivePosterWidth();
 
   const uniqueItems = useMemo(() => {
     const deduped = dedupeItems(items || []);
-    return deduped.filter((item) =>
+    const filtered = deduped.filter((item) =>
       isTop10 ? Boolean(item.poster_path || item.backdrop_path) : Boolean(item.backdrop_path)
     );
+    return isTop10 ? filtered.slice(0, 10) : filtered;
   }, [items, isTop10]);
 
   const displayedItems = renderAll ? uniqueItems : uniqueItems.slice(0, 8);
@@ -468,25 +469,31 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
 
         <div
           ref={rowRef}
-          className={`flex items-center overflow-x-auto scrollbar-hide ${isTop10 ? 'gap-8 py-4' : 'gap-4 py-4'} ${isDragging ? 'cursor-grabbing select-none' : 'cursor-grab'}`}
+          className={`flex items-center overflow-x-auto scrollbar-hide ${isTop10 ? 'gap-8 py-4' : 'gap-2.5 sm:gap-3 py-3'} ${isDragging ? 'cursor-grabbing select-none' : 'cursor-grab'}`}
           onMouseDown={handleMouseDown}
           onMouseLeave={handleMouseLeave}
           onMouseUp={handleMouseUp}
           onMouseMove={handleMouseMove}
         >
-          <div className={`${isTop10 ? 'w-4' : 'w-8'} shrink-0`} />
+          <div className={`${isTop10 ? 'w-4' : 'w-9'} shrink-0`} />
           
           {displayedItems.length === 0 ? (
             [...Array(6)].map((_, index) => (
-              <div key={`skeleton-${index}`} className={`relative z-10 flex-shrink-0 flex items-center ${isTop10 ? 'gap-0' : 'w-[300px] md:w-[400px] lg:w-[450px]'}`}>
-                {isTop10 && (
-                  <div className="flex-shrink-0 flex items-center justify-center z-10 select-none">
-                    <span className="text-[95px] sm:text-[115px] md:text-[130px] lg:text-[145px] font-sans font-black leading-none pointer-events-none select-none tracking-tighter" style={{ WebkitTextStroke: '2px rgba(255, 255, 255, 0.4)', color: 'transparent' }}>
-                      {(index + 1).toString().padStart(2, '0')}
-                    </span>
-                  </div>
+              <div
+                key={`skeleton-${index}`}
+                className={`relative z-10 flex-shrink-0 flex items-center ${
+                  isTop10
+                    ? 'gap-0'
+                    : 'w-[220px] sm:w-[240px] md:w-[clamp(210px,calc((100vw-172px)/3.2),275px)] lg:w-[clamp(215px,calc((100vw-184px)/4.2),285px)] xl:w-[clamp(215px,calc((100vw-196px)/5.2),330px)]'
+                }`}
+              >
+                {isTop10 ? (
+                  <RankedItem rank={index + 1} posterWidth={top10PosterWidth}>
+                    <div className="relative rounded-lg overflow-hidden bg-white/5 animate-pulse z-20 w-full h-full" />
+                  </RankedItem>
+                ) : (
+                  <div className="relative rounded-xl overflow-hidden bg-white/5 animate-pulse z-20 w-full aspect-video" />
                 )}
-                <div className={`relative rounded-md overflow-hidden bg-white/5 animate-pulse z-20 ${isTop10 ? 'w-[130px] sm:w-[155px] md:w-[175px] lg:w-[195px] aspect-[2/3] -ml-3 sm:-ml-4 md:-ml-6' : 'w-full aspect-video'}`} />
               </div>
             ))
           ) : (
@@ -495,7 +502,7 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
             ))
           )}
 
-          <div ref={endSpacerRef} className={`${isTop10 ? 'w-4' : 'w-8'} shrink-0`} />
+          <div ref={endSpacerRef} className={`${isTop10 ? 'w-4' : 'w-9'} shrink-0`} />
         </div>
       </div>
     </div>

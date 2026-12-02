@@ -2,6 +2,27 @@ import { resolveAnimeMapping, preloadFribbMapping } from './fribb';
 import { extractBestLogoPath, primeLogoCache, IMAGE_BASE_URL_W500, setSeedItem, getSeedItem } from './tmdb';
 import { isValidTmdbId, sanitizeTmdbTitleFallbackQuery, tmdbProxyFetch } from './tmdbProxy';
 import { indexedDbCache } from '../lib/cache/indexedDbCache';
+import {
+  consolidateAnimeSearchResultsSync,
+  extractAnilistNativeCover,
+  fetchAnimeRelations,
+  groupAnimeSearchResults,
+  isValidAnilistPortraitUrl,
+  resetAnimeFranchiseCache,
+  resolveAnimeFranchise,
+  resolveAnimeSearchPoster,
+} from './animeFranchise';
+
+export {
+  consolidateAnimeSearchResultsSync,
+  extractAnilistNativeCover,
+  fetchAnimeRelations,
+  groupAnimeSearchResults,
+  isValidAnilistPortraitUrl,
+  resetAnimeFranchiseCache,
+  resolveAnimeFranchise,
+  resolveAnimeSearchPoster,
+};
 
 export const ANILIST_PROXY_PATH = '/api/anilist';
 export const ANILIST_SESSION_CACHE_PREFIX = 'anilist_v3_';
@@ -18,6 +39,7 @@ export type AnilistClientOperation =
   | 'trending'
   | 'newlyAdded'
   | 'details'
+  | 'relations'
   | 'byGenre'
   | 'byTag'
   | 'topRated'
@@ -187,6 +209,7 @@ export function resetAnilistClientCache(): void {
   anilistResponseCache.clear();
   inFlightAniList.clear();
   backgroundRefreshAniList.clear();
+  resetAnimeFranchiseCache();
 }
 
 export function isValidAnilistGraphqlPayload(
@@ -385,7 +408,7 @@ async function fetchAndPersistAniListNetwork(
   }
 }
 
-const fetchAniList = async (
+export const fetchAniList = async (
   operation: AnilistClientOperation,
   params: AnilistQueryParams = {},
   retries = 3
@@ -459,13 +482,36 @@ const fetchAniList = async (
   }
 };
 
-const normalizeAniListToTmdb = async (media: any, skipTmdbImages: boolean = false): Promise<any> => {
+const normalizeAniListToTmdb = async (
+  media: any,
+  skipTmdbImages: boolean = false,
+  options: { preserveAnilistPoster?: boolean } = {}
+): Promise<any> => {
   if (!media) return null;
+
+  const nativeCoverUrl = extractAnilistNativeCover(media);
+  const normalizedCoverImage = media.coverImage
+    ? {
+        extraLarge: media.coverImage.extraLarge || null,
+        large: media.coverImage.large || null,
+        medium: media.coverImage.medium || null,
+        color: media.coverImage.color || null,
+      }
+    : null;
 
   // Check if we already fully normalized this anime with TMDB images
   if (!skipTmdbImages) {
     const existing = getSeedItem('anime', media.id);
     if (existing && existing.anilist_raw?.relations) {
+      if (options.preserveAnilistPoster) {
+        const strictAnilistPoster = nativeCoverUrl || extractAnilistNativeCover(existing);
+        return {
+          ...existing,
+          coverImage: normalizedCoverImage || existing.coverImage,
+          anilist_poster_path: strictAnilistPoster,
+          poster_path: strictAnilistPoster,
+        };
+      }
       return existing;
     }
   }
@@ -500,14 +546,16 @@ const normalizeAniListToTmdb = async (media: any, skipTmdbImages: boolean = fals
     }
   }
 
-  let poster_path = media.coverImage?.extraLarge || media.coverImage?.large;
-  let backdrop_path = media.bannerImage || media.coverImage?.extraLarge;
+  let poster_path: string | null = nativeCoverUrl;
+  let backdrop_path = media.bannerImage || nativeCoverUrl;
   let logo_path: string | null = null;
   
   if (!skipTmdbImages && tmdbId && tmdbType) {
     const tmdbImages = await fetchTmdbImages(tmdbId, tmdbType);
     if (tmdbImages) {
-      if (tmdbImages.poster_path) poster_path = tmdbImages.poster_path;
+      if (!options.preserveAnilistPoster && tmdbImages.poster_path) {
+        poster_path = tmdbImages.poster_path;
+      }
       if (tmdbImages.backdrop_path) backdrop_path = tmdbImages.backdrop_path;
       if (tmdbImages.logo_path) logo_path = tmdbImages.logo_path;
     }
@@ -521,17 +569,22 @@ const normalizeAniListToTmdb = async (media: any, skipTmdbImages: boolean = fals
     fribb_mapping: mapping,
     source: 'anilist',
     media_type: 'anime',
+    format: media.format || null,
     anime_format: tmdbType,
     title: title,
     original_title: media.title?.native,
     name: title,
     original_name: media.title?.native,
     overview: media.description?.replace(/<[^>]*>?/gm, ''),
-    poster_path: poster_path,
+    coverImage: normalizedCoverImage,
+    anilist_poster_path: nativeCoverUrl,
+    poster_path: options.preserveAnilistPoster ? nativeCoverUrl : poster_path,
     backdrop_path: backdrop_path,
     logo_path: logo_path,
     vote_average: media.averageScore ? media.averageScore / 10 : 0,
-    first_air_date: media.startDate?.year ? `${media.startDate.year}-${String(media.startDate.month).padStart(2, '0')}-${String(media.startDate.day).padStart(2, '0')}` : undefined,
+    first_air_date: media.startDate?.year ? `${media.startDate.year}-${String(media.startDate.month || 1).padStart(2, '0')}-${String(media.startDate.day || 1).padStart(2, '0')}` : undefined,
+    season: media.season || null,
+    seasonYear: media.seasonYear || media.startDate?.year || null,
     genre_ids: [], 
     genres: media.genres?.map((g: string) => ({ id: g, name: g })) || [],
     status: media.status === 'RELEASING' ? 'Returning Series' : (media.status === 'FINISHED' ? 'Ended' : media.status),
@@ -540,7 +593,7 @@ const normalizeAniListToTmdb = async (media: any, skipTmdbImages: boolean = fals
     anilist_raw: media
   };
 
-  if (!skipTmdbImages) {
+  if (!skipTmdbImages && !options.preserveAnilistPoster) {
     setSeedItem('anime', media.id, normalized);
   }
   return normalized;
@@ -686,10 +739,22 @@ export const searchAnime = async (search: string, perPage = 20, skipTmdbImages =
   try {
     const data = await fetchAniList('search', { perPage: safePerPage, search: safeSearch });
     const mediaItems = data?.data?.Page?.media || [];
-    const results = await Promise.all(
-      mediaItems.map((item: any) => normalizeAniListToTmdb(item, skipTmdbImages))
-    );
-    return { results: results.filter(Boolean) };
+    const normalizedResults = (
+      await Promise.all(
+        mediaItems.map((item: any) =>
+          normalizeAniListToTmdb(item, skipTmdbImages, { preserveAnilistPoster: true })
+        )
+      )
+    ).filter(Boolean);
+
+    const { results, needsAsyncRootResolutionIds } =
+      consolidateAnimeSearchResultsSync(normalizedResults);
+
+    return {
+      results,
+      rawResults: normalizedResults,
+      needsAsyncRootResolutionIds,
+    };
   } catch (e) {
     console.error(`searchAnime failed for ${search}:`, e);
     return { results: [] };

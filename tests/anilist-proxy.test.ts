@@ -6,6 +6,7 @@ import healthHandler from '../api/health.js';
 import {
   ANILIST_CACHE_POLICIES,
   ANILIST_MEDIA_FIELDS,
+  ANILIST_RELATIONS_FIELDS,
   buildAnilistCacheControlHeader,
   buildCanonicalAnilistGetQuery,
   executeAnilistProxyRequest,
@@ -157,6 +158,13 @@ const FRONTEND_QUERIES: Record<AnilistOperationName, string> = {
       }
     }
   `,
+  relations: `
+    query ($id: Int) {
+      Media (id: $id, type: ANIME) {
+        ${ANILIST_RELATIONS_FIELDS}
+      }
+    }
+  `,
   byGenre: `
     query ($genre: String, $perPage: Int) {
       Page (page: 1, perPage: $perPage) {
@@ -241,6 +249,14 @@ describe('AniList Dual-Mode Proxy — Validation, Caching, Rate Limiting & Error
         expectedVars: { id: 16498 },
         expectedCanonicalQuery: 'id=16498&op=details',
         samplePayload: { data: { Media: { id: 16498, title: { english: 'Attack on Titan' } } } },
+      },
+      {
+        url: '/api/anilist?op=relations&id=16498',
+        expectedOp: 'relations',
+        expectedCategory: 'details',
+        expectedVars: { id: 16498 },
+        expectedCanonicalQuery: 'id=16498&op=relations',
+        samplePayload: { data: { Media: { id: 16498, relations: { edges: [] } } } },
       },
       {
         url: '/api/anilist?perPage=15&genre=Slice%20of%20Life&op=byGenre',
@@ -337,6 +353,7 @@ describe('AniList Dual-Mode Proxy — Validation, Caching, Rate Limiting & Error
       { op: 'trending', variables: { perPage: 15 }, samplePayload: { data: { Page: { media: [] } } } },
       { op: 'newlyAdded', variables: { perPage: 15 }, samplePayload: { data: { Page: { media: [] } } } },
       { op: 'details', variables: { id: 113415 }, samplePayload: { data: { Media: { id: 113415 } } } },
+      { op: 'relations', variables: { id: 113415 }, samplePayload: { data: { Media: { id: 113415, relations: { edges: [] } } } } },
       { op: 'byGenre', variables: { perPage: 15, genre: 'Sci-Fi' }, samplePayload: { data: { Page: { media: [] } } } },
       { op: 'byTag', variables: { perPage: 15, tag: 'Isekai' }, samplePayload: { data: { Page: { media: [] } } } },
       { op: 'topRated', variables: { perPage: 35, page: 1 }, samplePayload: { data: { Page: { media: [] } } } },

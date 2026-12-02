@@ -23,36 +23,71 @@ export const extractAnimeSeasons = (rawMedia: any): AnimeSeason[] => {
     }];
   }
 
-  const seasons: AnimeSeason[] = [];
-  
+  const rawEntries: Array<{
+    id: number;
+    title: string;
+    format: string;
+    year: number;
+    relationType?: string;
+    isCurrent: boolean;
+  }> = [];
+
+  const seen = new Set<number>();
   const currentTitle = rawMedia.title?.english || rawMedia.title?.romaji || "Current Season";
-  seasons.push({
-    anilistId: rawMedia.id,
-    title: currentTitle,
-    isCurrent: true,
+  seen.add(rawMedia.id);
+  rawEntries.push({
     id: rawMedia.id,
-    name: currentTitle,
-    season_number: rawMedia.id
+    title: currentTitle,
+    format: rawMedia.format || 'TV',
+    year: rawMedia.seasonYear || rawMedia.startDate?.year || 0,
+    isCurrent: true,
   });
-  
+
   for (const edge of rawMedia.relations.edges) {
-    if ((edge.relationType === 'PREQUEL' || edge.relationType === 'SEQUEL' || edge.relationType === 'ALTERNATIVE' || edge.relationType === 'PARENT') && 
-        edge.node.type === 'ANIME' && 
-        (edge.node.format === 'TV' || edge.node.format === 'TV_SHORT' || edge.node.format === 'ONA' || edge.node.format === 'MOVIE')) {
-      const edgeTitle = edge.node.title?.english || edge.node.title?.romaji || `Related (${edge.relationType})`;
-      seasons.push({
-        anilistId: edge.node.id,
+    if (
+      (edge.relationType === 'PREQUEL' ||
+        edge.relationType === 'SEQUEL' ||
+        edge.relationType === 'PARENT') &&
+      edge.node?.type === 'ANIME' &&
+      (edge.node.format === 'TV' ||
+        edge.node.format === 'TV_SHORT' ||
+        edge.node.format === 'ONA' ||
+        edge.node.format === 'MOVIE') &&
+      !seen.has(edge.node.id)
+    ) {
+      seen.add(edge.node.id);
+      const edgeTitle =
+        edge.node.title?.english ||
+        edge.node.title?.romaji ||
+        `Season (${edge.relationType})`;
+      rawEntries.push({
+        id: edge.node.id,
         title: edgeTitle,
+        format: edge.node.format || 'TV',
+        year: edge.node.seasonYear || edge.node.startDate?.year || 9999,
         relationType: edge.relationType,
         isCurrent: false,
-        id: edge.node.id,
-        name: edgeTitle,
-        season_number: edge.node.id
       });
     }
   }
-  
-  return seasons;
+
+  rawEntries.sort((a, b) => {
+    const aIsMovie = a.format === 'MOVIE' ? 1 : 0;
+    const bIsMovie = b.format === 'MOVIE' ? 1 : 0;
+    if (aIsMovie !== bIsMovie) return aIsMovie - bIsMovie;
+    if (a.year !== b.year) return a.year - b.year;
+    return a.id - b.id;
+  });
+
+  return rawEntries.map((entry) => ({
+    anilistId: entry.id,
+    title: entry.title,
+    relationType: entry.relationType,
+    isCurrent: entry.isCurrent,
+    id: entry.id,
+    name: entry.title,
+    season_number: entry.id,
+  }));
 };
 
 export interface AnimeNameAndSeason {
