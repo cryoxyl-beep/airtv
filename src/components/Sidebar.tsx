@@ -8,6 +8,7 @@ import {
   MoviesIcon,
 } from './MiyoroIcons';
 import { preloadHomeData, markHomeRevealShown } from '../pages/Home';
+import { isConstrainedConnection } from '../utils/networkPriority';
 import { useAuth } from '../contexts/AuthContext';
 import { getAvatarSrc } from '../config/profileAvatars';
 import ProfileModal from './ProfileModal';
@@ -86,8 +87,6 @@ export default function Sidebar({ hiddenBySplash = false }: { hiddenBySplash?: b
       window.clearTimeout(leaveTimerRef.current);
       leaveTimerRef.current = null;
     }
-    // Also warm home data whenever the user expands the sidebar
-    preloadHomeData().catch(() => {});
     setIsExpanded(true);
   };
 
@@ -101,8 +100,16 @@ export default function Sidebar({ hiddenBySplash = false }: { hiddenBySplash?: b
   };
 
   const handleItemHover = (path: string) => {
+    if (isConstrainedConnection()) return;
+    if (path === location.pathname) return;
     if (path === '/home') {
-      preloadHomeData().catch(() => {});
+      preloadHomeData('home').catch(() => {});
+    } else if (path === '/shows') {
+      preloadHomeData('shows').catch(() => {});
+    } else if (path === '/movies') {
+      preloadHomeData('movies').catch(() => {});
+    } else if (path === '/anime') {
+      preloadHomeData('anime').catch(() => {});
     }
   };
 

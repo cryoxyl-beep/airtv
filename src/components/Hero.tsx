@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Play, Info } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
-import { IMAGE_BASE_URL, fetchTrailer, resolveLogo, getCachedLogo, preloadLogosForItems } from '../api/tmdb';
+import { IMAGE_BASE_URL, fetchTrailer, resolveLogo, getCachedLogo, isAnimeEnrichmentInFlight } from '../api/tmdb';
+import { RequestPriority } from '../utils/networkPriority';
+import { enrichHeroSlideItem, mergeHeroEnrichedItem } from '../utils/homeLoader';
 import HeroSkeleton from './HeroSkeleton';
 import {
   AmbientColor,
@@ -17,12 +19,103 @@ interface HeroProps {
   isActive?: boolean;
 }
 
+const getHeroItemsSignature = (list: any[]): string => {
+  if (!Array.isArray(list)) return '';
+  return list
+    .map((item) => `${item?.source || item?.media_type || ''}:${item?.id ?? ''}`)
+    .join('|');
+};
+
+export interface HeroTrailerIdentity {
+  id: string | number | null;
+  source: string;
+  mediaType: 'movie' | 'tv' | 'anime';
+}
+
+/**
+ * Extracts the stable primitive identity required to fetch/select a hero slide's trailer.
+ * Metadata-only updates to the same slide (overview, runtime, genres, logo_path, ratings,
+ * or late-arriving AniList trailer metadata) produce identical values so slide-reset logic
+ * and active iframes are never torn down.
+ */
+export const getHeroTrailerIdentity = (item: any): HeroTrailerIdentity => {
+  if (!item || item.id === undefined || item.id === null) {
+    return { id: null, source: '', mediaType: 'movie' };
+  }
+  const source = typeof item.source === 'string' ? item.source : '';
+  if (source === 'anilist') {
+    return {
+      id: item.id,
+      source: 'anilist',
+      mediaType: 'anime',
+    };
+  }
+  const mediaType: 'movie' | 'tv' =
+    item.media_type === 'tv' || (!item.media_type && item.first_air_date) ? 'tv' : 'movie';
+  return {
+    id: item.id,
+    source,
+    mediaType,
+  };
+};
+
+/**
+ * Determines whether Hero should trigger an independent resolveLogo() call for the active item.
+ * - TMDB hero items always resolve immediately.
+ * - AniList hero items must NOT launch an independent search/multi lookup while anime
+ *   enrichment is pending/in-flight or after enrichment confirmed no TMDB mapping exists.
+ *   They only resolve via Hero when a TMDB ID / Fribb mapping is already present and
+ *   no anime enrichment is currently in flight.
+ */
+export const shouldResolveHeroLogo = (item: any): boolean => {
+  if (!item || item.id === undefined || item.id === null) return false;
+  if (item.source !== 'anilist') return true;
+  if (isAnimeEnrichmentInFlight(item.id)) return false;
+  return Boolean(
+    item.tmdb_id ||
+      item.fribb_mapping?.tmdbTvId ||
+      item.fribb_mapping?.tmdbMovieId
+  );
+};
+
+/**
+ * Non-destructive transition when AniList trailer metadata arrives for the active slide.
+ * Never replaces or tears down an already-active trailer key.
+ */
+export const resolveHeroTrailerTransition = (
+  currentTrailerKey: string | null,
+  nextAnilistTrailer: string | null
+): string | null => {
+  if (currentTrailerKey) return currentTrailerKey;
+  if (typeof nextAnilistTrailer === 'string' && nextAnilistTrailer.trim().length > 0) {
+    return nextAnilistTrailer.trim();
+  }
+  return null;
+};
+
+/**
+ * Returns true only when an active Hero tab has a valid trailer candidate, preventing
+ * premature 8-second fallback timers or YouTube listeners while trailerKey is null.
+ */
+export const shouldRunHeroTrailerLifecycle = (
+  trailerKey: string | null,
+  isActive: boolean
+): boolean => {
+  return Boolean(isActive && typeof trailerKey === 'string' && trailerKey.trim().length > 0);
+};
+
 export default function Hero({ items, isActive = true }: HeroProps) {
+  const itemsSignature = useMemo(() => getHeroItemsSignature(items), [items]);
   const [activeIndex, setActiveIndex] = useState(0);
-  const [prevItems, setPrevItems] = useState(items);
-  if (items !== prevItems) {
-    setPrevItems(items);
+  const [prevSignature, setPrevSignature] = useState(itemsSignature);
+  const [loadedSlideIndices, setLoadedSlideIndices] = useState<number[]>([0]);
+  const [enrichedSlides, setEnrichedSlides] = useState<Record<string, any>>({});
+
+  if (itemsSignature !== prevSignature) {
+    setPrevSignature(itemsSignature);
     setActiveIndex(0);
+    setLoadedSlideIndices([0]);
+    setEnrichedSlides({});
   }
 
   const [trailerKey, setTrailerKey] = useState<string | null>(null);
@@ -30,7 +123,15 @@ export default function Hero({ items, isActive = true }: HeroProps) {
   const [asyncLogoUrl, setAsyncLogoUrl] = useState<string | null>(null);
 
   const safeIndex = items && items.length > 0 ? activeIndex % items.length : 0;
-  const activeItem = items && items[safeIndex] ? items[safeIndex] : null;
+  const rawActiveItem = items && items[safeIndex] ? items[safeIndex] : null;
+  const activeSlideKey = rawActiveItem
+    ? `${rawActiveItem.source || rawActiveItem.media_type || ''}:${rawActiveItem.id}`
+    : '';
+  const activeItem = rawActiveItem
+    ? (enrichedSlides[activeSlideKey]
+        ? mergeHeroEnrichedItem(rawActiveItem, enrichedSlides[activeSlideKey])
+        : rawActiveItem)
+    : null;
 
   // Immediate synchronous logo check - ZERO frame delay, ZERO layout jump!
   const syncLogo = activeItem ? (getCachedLogo(activeItem) || activeItem.logo_path || null) : null;
@@ -38,12 +139,10 @@ export default function Hero({ items, isActive = true }: HeroProps) {
 
   const [ambientColors, setAmbientColors] = useState<Record<string, AmbientColor>>(() => {
     const initial: Record<string, AmbientColor> = {};
-    if (Array.isArray(items)) {
-      for (const item of items) {
-        const cached = getCachedAmbientColor(item);
-        if (cached) {
-          initial[getHeroAmbientCacheKey(item)] = cached;
-        }
+    if (Array.isArray(items) && items[0]) {
+      const cached = getCachedAmbientColor(items[0]);
+      if (cached) {
+        initial[getHeroAmbientCacheKey(items[0])] = cached;
       }
     }
     return initial;
@@ -51,48 +150,77 @@ export default function Hero({ items, isActive = true }: HeroProps) {
   const navigate = useNavigate();
   const iframeRef = React.useRef<HTMLIFrameElement>(null);
 
+  // Track which hero slides have been activated so inactive slides never download backdrops upfront
   useEffect(() => {
-    if (!items || items.length === 0) return;
-    preloadLogosForItems(items);
+    setLoadedSlideIndices((prev) => (prev.includes(safeIndex) ? prev : [...prev, safeIndex]));
+  }, [safeIndex]);
 
-    let isMounted = true;
-
-    // Immediately populate any already-cached ambient colors
-    setAmbientColors((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const item of items) {
-        const key = getHeroAmbientCacheKey(item);
-        const cached = getCachedAmbientColor(item);
-        if (cached && !next[key]) {
-          next[key] = cached;
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-
-    // Prepare ambient colors for all hero entries from their static artwork
-    const orderedIndices = items.map((_, i) => (safeIndex + i) % items.length);
-    for (const idx of orderedIndices) {
-      const item = items[idx];
-      if (!item) continue;
+  // Helper to defer ambient color extraction for the active slide only (never blocking primary hero paint)
+  const triggerActiveAmbientExtraction = useCallback(
+    (item: any, imageElement?: HTMLImageElement | null) => {
+      if (!item) return;
       const key = getHeroAmbientCacheKey(item);
-      if (getCachedAmbientColor(item)) continue;
+      const cached = getCachedAmbientColor(item);
+      if (cached) {
+        setAmbientColors((prev) => (prev[key] === cached ? prev : { ...prev, [key]: cached }));
+        return;
+      }
 
-      extractHeroAmbientColor(item).then((extracted) => {
-        if (!isMounted) return;
-        setAmbientColors((prev) => {
-          if (prev[key] === extracted) return prev;
-          return { ...prev, [key]: extracted };
+      extractHeroAmbientColor(item, { imageElement })
+        .then((extracted) => {
+          setAmbientColors((prev) => (prev[key] === extracted ? prev : { ...prev, [key]: extracted }));
+        })
+        .catch(() => {
+          // ignore optional ambient extraction failures
         });
-      });
+    },
+    []
+  );
+
+  // If the active slide already has a cached ambient color or AniList cover color, apply it immediately
+  // without starting secondary network downloads before the primary backdrop image loads.
+  useEffect(() => {
+    if (!activeItem) return;
+    const key = getHeroAmbientCacheKey(activeItem);
+    const cached = getCachedAmbientColor(activeItem);
+    if (cached) {
+      setAmbientColors((prev) => (prev[key] === cached ? prev : { ...prev, [key]: cached }));
+      return;
     }
 
+    const hasInstantHexColor = Boolean(
+      activeItem.anilist_raw?.coverImage?.color || activeItem.coverImage?.color
+    );
+    if (hasInstantHexColor) {
+      triggerActiveAmbientExtraction(activeItem);
+    }
+  }, [activeItem, triggerActiveAmbientExtraction]);
+
+  // Demand-driven enrichment for non-initial hero slides only when activated
+  useEffect(() => {
+    if (!activeItem || safeIndex === 0) return;
+    if (enrichedSlides[activeSlideKey]) return;
+
+    const alreadyDetailed =
+      activeItem.source === 'anilist'
+        ? Boolean(activeItem.tmdb_enriched)
+        : Boolean(activeItem.release_dates || activeItem.content_ratings || activeItem.runtime || activeItem.number_of_seasons);
+    if (alreadyDetailed) return;
+
+    let cancelled = false;
+    enrichHeroSlideItem(activeItem)
+      .then((enriched) => {
+        if (cancelled || !enriched) return;
+        // Keep transient anime enrichment failures retryable instead of pinning unenriched state
+        if (enriched.source === 'anilist' && !enriched.tmdb_enriched) return;
+        setEnrichedSlides((prev) => ({ ...prev, [activeSlideKey]: enriched }));
+      })
+      .catch(() => {});
+
     return () => {
-      isMounted = false;
+      cancelled = true;
     };
-  }, [items, safeIndex]);
+  }, [activeItem, safeIndex, activeSlideKey, enrichedSlides]);
 
   useEffect(() => {
     if (!document.getElementById('youtube-iframe-api')) {
@@ -109,41 +237,106 @@ export default function Hero({ items, isActive = true }: HeroProps) {
       setActiveIndex((current) => (current + 1) % items.length);
     }, 30000);
     return () => clearInterval(timer);
-  }, [items, isActive]);
+  }, [itemsSignature, items?.length, isActive]);
 
+  const activeItemRef = React.useRef<any>(activeItem);
+  activeItemRef.current = activeItem;
+
+  // Reset async logo state only when switching to a genuinely different slide
+  useEffect(() => {
+    setAsyncLogoUrl(null);
+  }, [activeSlideKey]);
+
+  // Logo resolution runs independently of trailer initialization so enriched metadata never resets trailers.
+  // For AniList hero items, shouldResolveHeroLogo prevents duplicate search/multi calls while
+  // anime enrichment is pending/in-flight or confirmed unmapped, while TMDB items resolve immediately.
+  const activeItemTmdbId = activeItem?.tmdb_id ?? null;
+  const activeItemEnriched = Boolean(activeItem?.tmdb_enriched);
+  const canResolveHeroLogo = shouldResolveHeroLogo(activeItem);
+  useEffect(() => {
+    if (!activeSlideKey || syncLogo || !canResolveHeroLogo) return;
+    const target = activeItemRef.current;
+    if (!target || !shouldResolveHeroLogo(target)) return;
+
+    let isCurrent = true;
+    resolveLogo(target, { priority: RequestPriority.HERO }).then((url) => {
+      if (isCurrent && url) {
+        setAsyncLogoUrl(url);
+      }
+    });
+
+    return () => {
+      isCurrent = false;
+    };
+  }, [activeSlideKey, activeItemTmdbId, activeItemEnriched, syncLogo, canResolveHeroLogo]);
+
+  // Trailer lifecycle depends strictly on stable active-item identity + active tab flag,
+  // never on the outer items array reference or progressive metadata enrichment updates.
+  const trailerIdentity = getHeroTrailerIdentity(activeItem);
+  const trailerItemId = trailerIdentity.id;
+  const trailerItemSource = trailerIdentity.source;
+  const trailerItemMediaType = trailerIdentity.mediaType;
+  const activeAnilistTrailer =
+    trailerItemSource === 'anilist' &&
+    typeof activeItem?.trailer === 'string' &&
+    activeItem.trailer.trim().length > 0
+      ? activeItem.trailer.trim()
+      : null;
+
+  // Effect 1: Slide identity reset & initial trailer fetch (only on genuine slide change or tab toggle)
   useEffect(() => {
     let isCurrent = true;
-    
-    // Clean up previous trailer and async logo state
+
+    // Clean up previous trailer state when switching slides or deactivating tab
     setTrailerKey(null);
     setCanShowTrailer(false);
-    setAsyncLogoUrl(null);
 
-    if (!activeItem) return;
-
-    if (!syncLogo) {
-      resolveLogo(activeItem).then(url => {
-        if (isCurrent && url) {
-          setAsyncLogoUrl(url);
-        }
-      });
-    }
-
-    if (!isActive) {
+    if (trailerItemId === null || !isActive) {
       return () => {
         isCurrent = false;
       };
     }
 
-    const fetchT = activeItem.source === 'anilist' 
-      ? Promise.resolve(activeItem.trailer)
-      : fetchTrailer(activeItem.id, activeItem.media_type || (activeItem.first_air_date ? 'tv' : 'movie'));
-    
-    fetchT.then(key => {
-      if (isCurrent && key) {
-        setTrailerKey(key);
+    if (trailerItemSource === 'anilist') {
+      const initialTrailer = activeItemRef.current?.trailer;
+      if (typeof initialTrailer === 'string' && initialTrailer.trim().length > 0) {
+        setTrailerKey(initialTrailer.trim());
       }
-    });
+      return () => {
+        isCurrent = false;
+      };
+    }
+
+    const numericTmdbId = Number(trailerItemId);
+    const tmdbTrailerMediaType: 'movie' | 'tv' = trailerItemMediaType === 'tv' ? 'tv' : 'movie';
+    if (Number.isFinite(numericTmdbId)) {
+      fetchTrailer(numericTmdbId, tmdbTrailerMediaType).then((key) => {
+        if (isCurrent && key) {
+          setTrailerKey(key);
+        }
+      });
+    }
+
+    return () => {
+      isCurrent = false;
+    };
+  }, [trailerItemId, trailerItemSource, trailerItemMediaType, isActive]);
+
+  // Effect 2: Non-destructive AniList trailer population when enrichment supplies a trailer later.
+  // Never tears down an existing active trailer iframe or resets an already-running fallback timer.
+  useEffect(() => {
+    if (!isActive || trailerItemSource !== 'anilist' || !activeAnilistTrailer) return;
+    setTrailerKey((prev) => resolveHeroTrailerTransition(prev, activeAnilistTrailer));
+  }, [trailerItemId, trailerItemSource, activeAnilistTrailer, isActive]);
+
+  // Effect 3: Active iframe YouTube listener, 8-second fallback reveal timer, and teardown.
+  // Only runs when a valid trailerKey exists on an active Hero tab.
+  useEffect(() => {
+    if (!shouldRunHeroTrailerLifecycle(trailerKey, isActive)) {
+      return;
+    }
+
+    let isCurrent = true;
 
     // Listen for YouTube postMessage API to know exactly when it starts playing
     const handleMessage = (event: MessageEvent) => {
@@ -168,11 +361,14 @@ export default function Hero({ items, isActive = true }: HeroProps) {
       clearTimeout(timer);
       window.removeEventListener('message', handleMessage);
       if (iframeRef.current && iframeRef.current.contentWindow) {
-        iframeRef.current.contentWindow.postMessage(JSON.stringify({ event: 'command', func: 'pauseVideo', args: [] }), '*');
+        iframeRef.current.contentWindow.postMessage(
+          JSON.stringify({ event: 'command', func: 'pauseVideo', args: [] }),
+          '*'
+        );
         iframeRef.current.src = 'about:blank';
       }
     };
-  }, [activeIndex, items, isActive]);
+  }, [trailerKey, isActive]);
 
   useEffect(() => {
     if (!trailerKey) return;
@@ -323,7 +519,7 @@ export default function Hero({ items, isActive = true }: HeroProps) {
         aria-hidden="true"
       >
         {items.map((item, idx) => {
-          const isActive = idx === activeIndex;
+          const isAmbientActive = idx === safeIndex;
           const key = getHeroAmbientCacheKey(item);
           const itemColor =
             ambientColors[key] || getCachedAmbientColor(item) || DEFAULT_AMBIENT_COLOR;
@@ -331,7 +527,7 @@ export default function Hero({ items, isActive = true }: HeroProps) {
             <div
               key={`ambient-${key}-${idx}`}
               className={`absolute inset-0 transition-opacity duration-1000 ease-in-out will-change-opacity ${
-                isActive ? 'opacity-100' : 'opacity-0'
+                isAmbientActive ? 'opacity-100' : 'opacity-0'
               }`}
               style={{
                 background: buildAmbientBackgroundStyle(itemColor),
@@ -377,16 +573,28 @@ export default function Hero({ items, isActive = true }: HeroProps) {
         {/* Layer 1: Static Backdrop Images (Strictly clipped inside rounded hero container) */}
         <div className="absolute inset-0 w-full h-full z-10 pointer-events-none overflow-hidden rounded-[inherit]">
           {items.map((item, idx) => {
-            const isActive = idx === safeIndex;
-            const isVisible = isActive && !isTrailerVisible;
+            const isSlideActive = idx === safeIndex;
+            if (!isSlideActive && !loadedSlideIndices.includes(idx)) {
+              return null;
+            }
+            const slideKey = `${item.source || item.media_type || ''}:${item.id}`;
+            const displaySlideItem = enrichedSlides[slideKey]
+              ? mergeHeroEnrichedItem(item, enrichedSlides[slideKey])
+              : item;
+            const isVisible = isSlideActive && !isTrailerVisible;
             return (
               <img 
                 key={`base-${item.id}`}
-                src={(item.backdrop_path?.startsWith('http') ? item.backdrop_path : `${IMAGE_BASE_URL}${item.backdrop_path}`)} 
-                alt={item.title || item.name} 
-                loading={idx <= 2 ? "eager" : "lazy"}
+                src={(displaySlideItem.backdrop_path?.startsWith('http') ? displaySlideItem.backdrop_path : `${IMAGE_BASE_URL}${displaySlideItem.backdrop_path}`)} 
+                alt={displaySlideItem.title || displaySlideItem.name} 
+                loading={isSlideActive ? "eager" : "lazy"}
                 decoding="async"
-                fetchPriority={isActive ? "high" : "auto"}
+                fetchPriority={isSlideActive ? "high" : "low"}
+                onLoad={(e) => {
+                  if (isSlideActive) {
+                    triggerActiveAmbientExtraction(displaySlideItem, e.currentTarget);
+                  }
+                }}
                 className={`absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-700 ease-in-out ${isVisible ? 'opacity-100' : 'opacity-0'}`}
               />
             );

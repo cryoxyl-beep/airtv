@@ -1,7 +1,7 @@
 import React from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import Landing from './pages/Landing';
-import Home, { preloadHomeData, markHomeRevealShown, isHomeRevealShown } from './pages/Home';
+import Home, { markHomeRevealShown, isHomeRevealShown } from './pages/Home';
 import WatchPage from './pages/WatchPage';
 import PlayerPage from './pages/PlayerPage';
 import BrowsePage from './pages/BrowsePage';
@@ -112,11 +112,6 @@ function NotFoundRoute() {
 }
 
 export default function App() {
-  React.useEffect(() => {
-    // Eagerly preheat Home screen data in background as soon as app boots
-    preloadHomeData().catch(() => {});
-  }, []);
-
   return (
     <AuthProvider>
       <BrowserRouter>

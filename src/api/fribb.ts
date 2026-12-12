@@ -176,16 +176,48 @@ export function resetFribbClientCache(): void {
   backgroundRefreshPromise = null;
 }
 
-export const resolveAnimeMapping = async (anilistId: number): Promise<FribbMapping> => {
+export type FribbMappingStatus = 'FOUND' | 'NOT_FOUND' | 'UNAVAILABLE';
+
+export interface FribbMappingResolution {
+  status: FribbMappingStatus;
+  mapping: FribbMapping | null;
+}
+
+export const resolveAnimeMappingWithStatus = async (
+  anilistId: number
+): Promise<FribbMappingResolution> => {
   await preloadFribbMapping();
   const mapping = anilistToMapping.get(anilistId);
   if (mapping) {
-    return mapping;
+    if (mapping.mappingFound) {
+      return { status: 'FOUND', mapping };
+    }
+    return { status: 'NOT_FOUND', mapping };
+  }
+
+  if (!isInitialized) {
+    return { status: 'UNAVAILABLE', mapping: null };
+  }
+
+  return {
+    status: 'NOT_FOUND',
+    mapping: {
+      anilistId,
+      mappingFound: false,
+      type: 'TV',
+    },
+  };
+};
+
+export const resolveAnimeMapping = async (anilistId: number): Promise<FribbMapping> => {
+  const resolution = await resolveAnimeMappingWithStatus(anilistId);
+  if (resolution.mapping) {
+    return resolution.mapping;
   }
   return {
     anilistId,
     mappingFound: false,
-    type: 'TV'
+    type: 'TV',
   };
 };
 

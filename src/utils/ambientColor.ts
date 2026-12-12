@@ -1,4 +1,5 @@
 import { IMAGE_BASE_URL_W500 } from '../api/tmdb';
+import { isConstrainedConnection } from './networkPriority';
 
 export interface AmbientColor {
   r: number;
@@ -377,16 +378,66 @@ export function getCachedAmbientColor(item: any): AmbientColor | null {
   return ambientColorCache.get(key) || null;
 }
 
+export interface ExtractAmbientColorOptions {
+  /** Optional already-decoded HTMLImageElement to sample directly without triggering a duplicate image download. */
+  imageElement?: HTMLImageElement | null;
+}
+
+/**
+ * Clears in-memory ambient color caches (primarily for unit tests).
+ */
+export function resetAmbientColorCache(): void {
+  ambientColorCache.clear();
+  inFlightExtractions.clear();
+}
+
 /**
  * Extracts and caches the dominant ambient color for a single hero item from its static artwork.
  * Never extracts from video or trailers.
+ * Stage 1: Reuses AniList coverImage.color or an already-decoded image element before issuing any extra image download.
  */
-export async function extractHeroAmbientColor(item: any): Promise<AmbientColor> {
+export async function extractHeroAmbientColor(
+  item: any,
+  options: ExtractAmbientColorOptions = {}
+): Promise<AmbientColor> {
   if (!item) return DEFAULT_AMBIENT_COLOR;
 
   const key = getHeroAmbientCacheKey(item);
   const cached = ambientColorCache.get(key);
   if (cached) return cached;
+
+  // 1. Fast zero-network path: reuse AniList curated cover color when available
+  const hexColor = item.anilist_raw?.coverImage?.color || item.coverImage?.color;
+  if (typeof hexColor === 'string' && hexColor.length > 0) {
+    const parsed = parseHexToAmbient(hexColor);
+    if (parsed) {
+      ambientColorCache.set(key, parsed);
+      return parsed;
+    }
+  }
+
+  // 2. Fast zero-network path: attempt direct canvas sampling from an already-decoded primary image element
+  const existingImg = options.imageElement;
+  if (
+    existingImg &&
+    typeof document !== 'undefined' &&
+    existingImg.complete &&
+    existingImg.naturalWidth > 0
+  ) {
+    try {
+      const extracted = extractColorsFromImageElement(existingImg);
+      ambientColorCache.set(key, extracted);
+      return extracted;
+    } catch {
+      // Canvas was tainted (non-CORS image) — fall through cleanly
+    }
+  }
+
+  // 3. On constrained connections, avoid extra decorative CORS image downloads
+  if (isConstrainedConnection()) {
+    ambientColorCache.set(key, DEFAULT_AMBIENT_COLOR);
+    return DEFAULT_AMBIENT_COLOR;
+  }
 
   const existingPromise = inFlightExtractions.get(key);
   if (existingPromise) return existingPromise;
@@ -394,11 +445,8 @@ export async function extractHeroAmbientColor(item: any): Promise<AmbientColor> 
   const promise = (async (): Promise<AmbientColor> => {
     const imageUrl = resolveExtractionImageUrl(item);
     if (!imageUrl) {
-      const hexFallback = item.anilist_raw?.coverImage?.color;
-      const parsed = hexFallback ? parseHexToAmbient(hexFallback) : null;
-      const result = parsed || DEFAULT_AMBIENT_COLOR;
-      ambientColorCache.set(key, result);
-      return result;
+      ambientColorCache.set(key, DEFAULT_AMBIENT_COLOR);
+      return DEFAULT_AMBIENT_COLOR;
     }
 
     try {
@@ -425,11 +473,8 @@ export async function extractHeroAmbientColor(item: any): Promise<AmbientColor> 
         }
       }
 
-      const hexFallback = item.anilist_raw?.coverImage?.color;
-      const parsed = hexFallback ? parseHexToAmbient(hexFallback) : null;
-      const fallback = parsed || DEFAULT_AMBIENT_COLOR;
-      ambientColorCache.set(key, fallback);
-      return fallback;
+      ambientColorCache.set(key, DEFAULT_AMBIENT_COLOR);
+      return DEFAULT_AMBIENT_COLOR;
     } finally {
       inFlightExtractions.delete(key);
     }
@@ -440,12 +485,19 @@ export async function extractHeroAmbientColor(item: any): Promise<AmbientColor> 
 }
 
 /**
- * Preloads and caches ambient colors for all hero entries in parallel so colors
- * are ready before their corresponding slides become active.
+ * Bounded helper to warm ambient colors for a small set of hero entries when explicitly requested.
+ * Skips extra downloads on constrained connections.
  */
 export async function preloadHeroAmbientColors(items: any[]): Promise<void> {
-  if (!Array.isArray(items) || items.length === 0) return;
-  await Promise.allSettled(items.map((item) => extractHeroAmbientColor(item)));
+  if (!Array.isArray(items) || items.length === 0 || isConstrainedConnection()) return;
+  const limited = items.slice(0, 3);
+  for (const item of limited) {
+    try {
+      await extractHeroAmbientColor(item);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /**

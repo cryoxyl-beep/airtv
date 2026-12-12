@@ -2,8 +2,19 @@ import React, { useRef, useState, useEffect, useLayoutEffect, useMemo, useCallba
 import { useNavigate } from 'react-router-dom';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { IMAGE_BASE_URL_W500, resolveLogo, getCachedLogo, fetchDetails } from '../api/tmdb';
+import { enrichAnimeArtwork } from '../api/anilist';
 import { buildAnimeEpisodeList } from '../api/animeResolver';
 import { dedupeItems } from '../utils/dedupe';
+import {
+  RequestPriority,
+  getCardObserverRootMargin,
+} from '../utils/networkPriority';
+import {
+  computeAlignedRowScrollTarget,
+  computeLandscapeRowMetrics,
+  estimateAvailableRowWidth,
+  type LandscapeRowMetrics,
+} from '../utils/rowLayout';
 import RatingRing from './MiyoroRatingRing';
 import { RankedItem } from './MiyoroRankNumbers';
 import { useTitleHoverPreview } from './TitleHoverPreview';
@@ -35,29 +46,39 @@ interface RowProps {
   title: string;
   items: any[];
   isTop10?: boolean;
+  isFirstRow?: boolean;
 }
 
 const visibilityListeners = new Map<Element, () => void>();
 let globalObserver: IntersectionObserver | null = null;
+let globalObserverMargin: string | null = null;
 
 const getGlobalObserver = () => {
   if (typeof window === "undefined") return null;
-  if (!globalObserver) {
-    globalObserver = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          if (entry.isIntersecting) {
-            const callback = visibilityListeners.get(entry.target);
-            if (callback) {
-              callback();
-              globalObserver?.unobserve(entry.target);
-              visibilityListeners.delete(entry.target);
+  const targetMargin = getCardObserverRootMargin();
+  if (!globalObserver || globalObserverMargin !== targetMargin) {
+    if (globalObserver && visibilityListeners.size === 0) {
+      globalObserver.disconnect();
+      globalObserver = null;
+    }
+    if (!globalObserver) {
+      globalObserverMargin = targetMargin;
+      globalObserver = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting) {
+              const callback = visibilityListeners.get(entry.target);
+              if (callback) {
+                callback();
+                globalObserver?.unobserve(entry.target);
+                visibilityListeners.delete(entry.target);
+              }
             }
-          }
-        });
-      },
-      { rootMargin: "1200px" }
-    );
+          });
+        },
+        { rootMargin: targetMargin }
+      );
+    }
   }
   return globalObserver;
 };
@@ -74,20 +95,61 @@ const unobserveElement = (element: Element) => {
 
 const rowScrollPositions = new Map<string, number>();
 
-export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; isGridCard?: boolean; hideTitleWithLogo?: boolean }> = React.memo(({ item, isTop10 = false, index, isGridCard = false, hideTitleWithLogo = false }) => {
+/**
+ * Determines whether a landscape card should invoke async `resolveLogo`.
+ * Prevents repeating TMDB search/multi when anime enrichment already completed with no TMDB ID match.
+ */
+export const shouldResolveCardLogo = (item: any): boolean => {
+  if (!item) return false;
+  if (item.source === 'anilist') {
+    if (!item.tmdb_enriched) return false;
+    const hasTmdbId = Boolean(
+      item.tmdb_id || item.fribb_mapping?.tmdbTvId || item.fribb_mapping?.tmdbMovieId
+    );
+    return hasTmdbId;
+  }
+  return true;
+};
+
+export const RowCard: React.FC<{
+  item: any;
+  isTop10?: boolean;
+  index: number;
+  isGridCard?: boolean;
+  hideTitleWithLogo?: boolean;
+  cardWidth?: number;
+  isFirstRow?: boolean;
+}> = React.memo(({ item, isTop10 = false, index, isGridCard = false, hideTitleWithLogo = false, cardWidth, isFirstRow = false }) => {
+  const [displayItem, setDisplayItem] = useState<any>(item);
   const initialLogo = isTop10 ? null : getCachedLogo(item);
   const [logo, setLogo] = useState<string | null>(initialLogo);
-  const [loadingLogo, setLoadingLogo] = useState(!initialLogo && !isTop10);
+  const [loadingLogo, setLoadingLogo] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
-  const [isVisible, setIsVisible] = useState(index < 6);
-  const [isHovered, setIsHovered] = useState(false);
+  const enrichmentAttemptedKeyRef = useRef<string | null>(null);
+  const isInitialCriticalCard = isFirstRow && index < (isTop10 ? 5 : 4);
+  const [isVisible, setIsVisible] = useState(isInitialCriticalCard);
   const navigate = useNavigate();
-  const hoverPreview = useTitleHoverPreview(item, frameRef);
+  const hoverPreview = useTitleHoverPreview(displayItem, frameRef);
   const top10PosterWidth = useResponsivePosterWidth();
+  const isCardElevated = hoverPreview.isHovered || hoverPreview.isTransforming;
 
   useEffect(() => {
-    if (isTop10 || isVisible || logo) return;
+    setDisplayItem(item);
+    const cached = isTop10 ? null : getCachedLogo(item);
+    setLogo(cached);
+    setLoadingLogo(false);
+    enrichmentAttemptedKeyRef.current = null;
+  }, [item, isTop10]);
+
+  const needsAnimeEnrichment =
+    !isTop10 &&
+    displayItem?.source === 'anilist' &&
+    !displayItem?.tmdb_enriched;
+
+  useEffect(() => {
+    if (isTop10 || isVisible) return;
+    if (logo && !needsAnimeEnrichment) return;
     const el = cardRef.current;
     if (el) {
       observeElement(el, () => {
@@ -99,11 +161,51 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
         unobserveElement(el);
       }
     };
-  }, [isTop10, isVisible, logo]);
+  }, [isTop10, isVisible, logo, needsAnimeEnrichment]);
+
+  // Demand-driven bounded TMDB artwork enrichment for visible AniList cards
+  // AniList artwork displays immediately; TMDB landscape backdrop & logo upgrade progressively once ready
+  useEffect(() => {
+    if (!isVisible || !needsAnimeEnrichment) return;
+
+    const attemptKey = `${displayItem?.source || ''}:${displayItem?.id ?? ''}`;
+    if (enrichmentAttemptedKeyRef.current === attemptKey) return;
+    enrichmentAttemptedKeyRef.current = attemptKey;
+
+    let mounted = true;
+    const priority = isFirstRow ? RequestPriority.VISIBLE_ROW : RequestPriority.VISIBLE_CARD;
+
+    if (!getCachedLogo(displayItem)) {
+      setLoadingLogo(true);
+    }
+
+    enrichAnimeArtwork(displayItem, { priority })
+      .then((enriched) => {
+        if (!mounted || !enriched) return;
+        setDisplayItem(enriched);
+        const enrichedLogo = getCachedLogo(enriched);
+        if (enrichedLogo) {
+          setLogo(enrichedLogo);
+          setLoadingLogo(false);
+        } else if (!shouldResolveCardLogo(enriched)) {
+          // Stop loading pulse when confirmed unmapped or after transient error (AniList artwork remains visible)
+          setLoadingLogo(false);
+        }
+      })
+      .catch(() => {
+        if (mounted) {
+          setLoadingLogo(false);
+        }
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [isVisible, needsAnimeEnrichment, displayItem, isFirstRow]);
 
   useEffect(() => {
     if (isTop10) return;
-    const cached = getCachedLogo(item);
+    const cached = getCachedLogo(displayItem);
     if (cached) {
       setLogo(cached);
       setLoadingLogo(false);
@@ -112,15 +214,23 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
 
     if (!isVisible) return;
 
+    // Wait for visible anime enrichment first, and never repeat TMDB search if enrichment confirmed no TMDB ID match
+    if (!shouldResolveCardLogo(displayItem)) {
+      setLoadingLogo(false);
+      return;
+    }
+
     let mounted = true;
     setLoadingLogo(true);
+    const priority = isFirstRow ? RequestPriority.VISIBLE_ROW : RequestPriority.VISIBLE_CARD;
+
     const getLogo = async () => {
       try {
-        const foundLogo = await resolveLogo(item);
+        const foundLogo = await resolveLogo(displayItem, { priority });
         if (!mounted) return;
         setLogo(foundLogo);
-      } catch (e) {
-        // ignore
+      } catch {
+        if (mounted) setLogo(null);
       } finally {
         if (mounted) setLoadingLogo(false);
       }
@@ -129,44 +239,43 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
     return () => {
       mounted = false;
     };
-  }, [item, isVisible, isTop10]);
+  }, [displayItem, isVisible, isTop10, isFirstRow]);
 
   const handleMouseEnter = (e: React.MouseEvent) => {
-    setIsHovered(true);
     hoverPreview.onMouseEnter(e);
     // Prefetch full metadata & episodes on hover so clicking is instant
-    if (item.source === 'anilist') {
+    if (displayItem.source === 'anilist') {
       buildAnimeEpisodeList(
-        item.id,
-        item.number_of_episodes || 12,
-        item.anilist_raw?.streamingEpisodes,
-        item.backdrop_path
+        displayItem.id,
+        displayItem.number_of_episodes || 12,
+        displayItem.anilist_raw?.streamingEpisodes,
+        displayItem.backdrop_path
       ).catch(() => {});
-    } else if (item.id) {
-      const type = item.media_type || (item.first_air_date ? 'tv' : 'movie');
-      fetchDetails(item.id, type === 'tv' ? 'tv' : 'movie').catch(() => {});
+    } else if (displayItem.id) {
+      const type = displayItem.media_type || (displayItem.first_air_date ? 'tv' : 'movie');
+      fetchDetails(displayItem.id, type === 'tv' ? 'tv' : 'movie').catch(() => {});
     }
   };
 
-  const posterImg = item.poster_path
-    ? (item.poster_path.startsWith('http') ? item.poster_path : `${IMAGE_BASE_URL_W500}${item.poster_path}`)
-    : (item.backdrop_path?.startsWith('http') ? item.backdrop_path : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`);
+  const posterImg = displayItem.poster_path
+    ? (displayItem.poster_path.startsWith('http') ? displayItem.poster_path : `${IMAGE_BASE_URL_W500}${displayItem.poster_path}`)
+    : (displayItem.backdrop_path?.startsWith('http') ? displayItem.backdrop_path : `${IMAGE_BASE_URL_W500}${displayItem.backdrop_path}`);
 
-  const backdropImg = item.backdrop_path
-    ? (item.backdrop_path.startsWith('http') ? item.backdrop_path : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`)
+  const backdropImg = displayItem.backdrop_path
+    ? (displayItem.backdrop_path.startsWith('http') ? displayItem.backdrop_path : `${IMAGE_BASE_URL_W500}${displayItem.backdrop_path}`)
     : posterImg;
 
   const currentImg = isTop10 ? posterImg : backdropImg;
 
   const handleCardClick = () => {
-    if (item.source === 'anilist') {
-      navigate(`/anime/${item.id}`, { state: { item } });
+    if (displayItem.source === 'anilist') {
+      navigate(`/anime/${displayItem.id}`, { state: { item: displayItem } });
     } else {
-      const type = item.media_type || (item.first_air_date ? 'tv' : 'movie');
+      const type = displayItem.media_type || (displayItem.first_air_date ? 'tv' : 'movie');
       if (type === 'tv') {
-        navigate(`/watch/tv/${item.id}`, { state: { item } });
+        navigate(`/watch/tv/${displayItem.id}`, { state: { item: displayItem } });
       } else {
-        navigate(`/watch/movie/${item.id}`, { state: { item } });
+        navigate(`/watch/movie/${displayItem.id}`, { state: { item: displayItem } });
       }
     }
   };
@@ -177,10 +286,7 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
       tabIndex={0}
       data-card-transforming={hoverPreview.isTransforming ? 'true' : 'false'}
       onMouseEnter={handleMouseEnter}
-      onMouseLeave={() => {
-        setIsHovered(false);
-        hoverPreview.onMouseLeave();
-      }}
+      onMouseLeave={hoverPreview.onMouseLeave}
       onMouseDown={hoverPreview.onMouseDown}
       onFocus={hoverPreview.onFocus}
       onBlur={hoverPreview.onBlur}
@@ -199,14 +305,15 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
     >
       <img
         src={currentImg}
-        alt={item.title || item.name}
+        alt={displayItem.title || displayItem.name}
         className="w-full h-full object-cover"
-        loading={index < 6 ? "eager" : "lazy"}
+        loading={isInitialCriticalCard ? "eager" : "lazy"}
+        fetchPriority={isFirstRow && index < 4 ? "high" : "auto"}
         decoding="async"
         draggable={false}
       />
 
-      <RatingRing value={item.vote_average ?? item.rating ?? (item.averageScore ? item.averageScore / 10 : null)} corner="top-right" className="z-30" />
+      <RatingRing value={displayItem.vote_average ?? displayItem.rating ?? (displayItem.averageScore ? displayItem.averageScore / 10 : null)} corner="top-right" className="z-30" />
 
       {/* Logo Overlay with subtle bottom gradient for readability (omitted on portrait Top 10 posters where artwork has embedded title) */}
       {!isTop10 && (
@@ -217,23 +324,24 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
             <>
               <img
                 src={logo}
-                alt={item.title || item.name}
+                alt={displayItem.title || displayItem.name}
                 className="max-h-[42%] max-w-[80%] object-contain object-center drop-shadow-[0_4px_10px_rgba(0,0,0,0.9)]"
+                loading={isInitialCriticalCard ? "eager" : "lazy"}
                 draggable={false}
                 decoding="async"
                 onError={() => {
                   setLogo(null);
                 }}
               />
-              {item.source === 'anilist' && !hideTitleWithLogo && (
+              {displayItem.source === 'anilist' && !hideTitleWithLogo && (
                 <p className="text-white/80 text-[11px] font-semibold tracking-wide drop-shadow-md mt-1 text-center line-clamp-1">
-                  {item.title || item.name}
+                  {displayItem.title || displayItem.name}
                 </p>
               )}
             </>
           ) : (
             <h3 className="text-white font-bold text-sm sm:text-base drop-shadow-md text-center line-clamp-2">
-              {item.title || item.name}
+              {displayItem.title || displayItem.name}
             </h3>
           )}
         </div>
@@ -241,25 +349,33 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
     </div>
   );
 
+  const landscapeCardStyle =
+    !isTop10 && !isGridCard && typeof cardWidth === 'number' && cardWidth > 0
+      ? { width: `${cardWidth}px` }
+      : undefined;
+
   return (
     <div
       ref={cardRef}
+      style={landscapeCardStyle}
       className={`relative flex-shrink-0 flex items-center group transition-all duration-300 ease-out ${
-        isHovered || hoverPreview.isTransforming ? 'z-50' : 'z-10'
+        isCardElevated ? 'z-50' : 'z-10'
       } ${
         isTop10
           ? 'gap-0'
           : isGridCard
           ? 'w-full'
-          : 'w-[220px] sm:w-[240px] md:w-[clamp(210px,calc((100vw-172px)/3.2),275px)] lg:w-[clamp(215px,calc((100vw-184px)/4.2),285px)] xl:w-[clamp(215px,calc((100vw-196px)/5.2),330px)]'
+          : landscapeCardStyle
+          ? ''
+          : 'w-[220px] sm:w-[240px] md:w-[calc((100%-12px)/2)] lg:w-[calc((100%-28px)/3)] xl:w-[calc((100%-42px)/4)]'
       }`}
     >
       {isTop10 ? (
         <RankedItem
           rank={index + 1}
           posterWidth={top10PosterWidth}
-          stroke={isHovered || hoverPreview.isTransforming ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,.42)'}
-          fill={isHovered || hoverPreview.isTransforming ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,.05)'}
+          stroke={isCardElevated ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,.42)'}
+          fill={isCardElevated ? 'rgba(255,255,255,0.14)' : 'rgba(255,255,255,.05)'}
         >
           {posterFrame}
         </RankedItem>
@@ -270,7 +386,7 @@ export const RowCard: React.FC<{ item: any; isTop10?: boolean; index: number; is
   );
 });
 
-const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps) {
+const Row = React.memo(function Row({ title, items, isTop10 = false, isFirstRow = false }: RowProps) {
   const rowRef = useRef<HTMLDivElement>(null);
   const endSpacerRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -281,6 +397,11 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
   const top10PosterWidth = useResponsivePosterWidth();
+
+  const [rowMetrics, setRowMetrics] = useState<LandscapeRowMetrics>(() => {
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
+    return computeLandscapeRowMetrics(estimateAvailableRowWidth(vw), vw);
+  });
 
   const uniqueItems = useMemo(() => {
     const deduped = dedupeItems(items || []);
@@ -300,13 +421,29 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
     return () => clearTimeout(timer);
   }, [renderAll]);
 
+  const recomputeRowMetrics = useCallback(() => {
+    if (isTop10 || typeof window === 'undefined') return;
+    const vw = window.innerWidth;
+    const measuredWidth = rowRef.current?.clientWidth || 0;
+    const availableWidth = measuredWidth > 0 ? measuredWidth : estimateAvailableRowWidth(vw);
+    const next = computeLandscapeRowMetrics(availableWidth, vw);
+    setRowMetrics((prev) =>
+      prev.columns === next.columns &&
+      prev.gap === next.gap &&
+      prev.cardWidth === next.cardWidth &&
+      prev.pageStride === next.pageStride
+        ? prev
+        : next
+    );
+  }, [isTop10]);
+
   const updateScrollEdges = useCallback(() => {
     const el = rowRef.current;
     if (!el) return;
     const { scrollLeft: sl, scrollWidth, clientWidth } = el;
     setCanScrollLeft(sl > 8);
 
-    // Measure untransformed layout right edge of the last card so CSS hover:scale-105 never inflates scrollWidth
+    // Measure untransformed layout right edge of the last card so CSS hover states never inflate scrollWidth
     const lastCard = endSpacerRef.current?.previousElementSibling as HTMLElement | null;
     if (displayedItems.length < uniqueItems.length) {
       setCanScrollRight(true);
@@ -318,16 +455,17 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
     }
   }, [displayedItems.length, uniqueItems.length]);
 
-  // Restore horizontal scroll from fast in-memory map
+  // Restore horizontal scroll from fast in-memory map & measure exact row width before paint
   useLayoutEffect(() => {
+    recomputeRowMetrics();
     const savedX = rowScrollPositions.get(title);
     if (savedX && rowRef.current && items.length > 0) {
       rowRef.current.scrollLeft = savedX;
     }
     updateScrollEdges();
-  }, [title, items.length, updateScrollEdges]);
+  }, [title, items.length, recomputeRowMetrics, updateScrollEdges]);
 
-  // Save horizontal scroll to fast in-memory map and keep edge arrow availability in sync
+  // Save horizontal scroll to fast in-memory map and keep dimensions & edge arrows in sync
   useEffect(() => {
     const handleScroll = () => {
       if (!renderAll) setRenderAll(true);
@@ -337,26 +475,35 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
       updateScrollEdges();
     };
 
+    const handleWindowResize = () => {
+      recomputeRowMetrics();
+      updateScrollEdges();
+    };
+
     const node = rowRef.current;
     if (node) {
       node.addEventListener('scroll', handleScroll, { passive: true });
     }
+    window.addEventListener('resize', handleWindowResize, { passive: true });
 
     let resizeObserver: ResizeObserver | null = null;
     if (node && typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
+        recomputeRowMetrics();
         updateScrollEdges();
       });
       resizeObserver.observe(node);
     }
 
+    recomputeRowMetrics();
     updateScrollEdges();
 
     return () => {
       if (node) node.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('resize', handleWindowResize);
       if (resizeObserver) resizeObserver.disconnect();
     };
-  }, [title, renderAll, updateScrollEdges, items.length]);
+  }, [title, renderAll, recomputeRowMetrics, updateScrollEdges, items.length]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
     if (!renderAll) setRenderAll(true);
@@ -402,15 +549,32 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
     if (!renderAll) setRenderAll(true);
     const el = rowRef.current;
     if (!el) return;
-    const step = Math.max(el.clientWidth * 0.78, 320);
-    el.scrollBy({
-      left: direction === 'left' ? -step : step,
+
+    if (isTop10) {
+      const step = Math.max(el.clientWidth * 0.78, 320);
+      el.scrollBy({
+        left: direction === 'left' ? -step : step,
+        behavior: 'smooth',
+      });
+      return;
+    }
+
+    const targetLeft = computeAlignedRowScrollTarget(
+      direction,
+      el.scrollLeft,
+      el.clientWidth,
+      el.scrollWidth,
+      rowMetrics
+    );
+    el.scrollTo({
+      left: targetLeft,
       behavior: 'smooth',
     });
   };
 
   const showLeftNav = hoveredEdge === 'left' && canScrollLeft && !isDragging && displayedItems.length > 0;
   const showRightNav = hoveredEdge === 'right' && canScrollRight && !isDragging && displayedItems.length > 0;
+  const skeletonCount = isTop10 ? 6 : Math.max(4, rowMetrics.columns || 4);
 
   return (
     <div
@@ -469,22 +633,25 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
 
         <div
           ref={rowRef}
-          className={`flex items-center overflow-x-auto scrollbar-hide ${isTop10 ? 'gap-8 py-4' : 'gap-2.5 sm:gap-3 py-3'} ${isDragging ? 'cursor-grabbing select-none' : 'cursor-grab'}`}
+          data-row-columns={isTop10 ? 'top10' : String(rowMetrics.columns)}
+          style={!isTop10 ? { gap: `${rowMetrics.gap}px` } : undefined}
+          className={`relative flex items-center overflow-x-auto scrollbar-hide ${
+            isTop10 ? 'gap-8 py-4' : 'py-3 md:mx-12'
+          } ${isDragging ? 'cursor-grabbing select-none' : 'cursor-grab'}`}
           onMouseDown={handleMouseDown}
           onMouseLeave={handleMouseLeave}
           onMouseUp={handleMouseUp}
           onMouseMove={handleMouseMove}
         >
-          <div className={`${isTop10 ? 'w-4' : 'w-9'} shrink-0`} />
+          <div className={`${isTop10 ? 'w-4' : 'w-9 md:hidden'} shrink-0`} />
           
           {displayedItems.length === 0 ? (
-            [...Array(6)].map((_, index) => (
+            [...Array(skeletonCount)].map((_, index) => (
               <div
                 key={`skeleton-${index}`}
+                style={!isTop10 ? { width: `${rowMetrics.cardWidth}px` } : undefined}
                 className={`relative z-10 flex-shrink-0 flex items-center ${
-                  isTop10
-                    ? 'gap-0'
-                    : 'w-[220px] sm:w-[240px] md:w-[clamp(210px,calc((100vw-172px)/3.2),275px)] lg:w-[clamp(215px,calc((100vw-184px)/4.2),285px)] xl:w-[clamp(215px,calc((100vw-196px)/5.2),330px)]'
+                  isTop10 ? 'gap-0' : ''
                 }`}
               >
                 {isTop10 ? (
@@ -498,11 +665,19 @@ const Row = React.memo(function Row({ title, items, isTop10 = false }: RowProps)
             ))
           ) : (
             displayedItems.map((item, index) => (
-              <RowCard key={`${item.id}-${item.tmdb_id || index}`} item={item} isTop10={isTop10} index={index} hideTitleWithLogo={true} />
+              <RowCard
+                key={`${item.id}-${item.tmdb_id || index}`}
+                item={item}
+                isTop10={isTop10}
+                index={index}
+                hideTitleWithLogo={true}
+                cardWidth={isTop10 ? undefined : rowMetrics.cardWidth}
+                isFirstRow={isFirstRow}
+              />
             ))
           )}
 
-          <div ref={endSpacerRef} className={`${isTop10 ? 'w-4' : 'w-9'} shrink-0`} />
+          <div ref={endSpacerRef} className={`${isTop10 ? 'w-4' : 'w-9 md:hidden'} shrink-0`} />
         </div>
       </div>
     </div>

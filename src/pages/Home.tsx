@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef, useMemo, useCallback } from 'react';
+import React, { useEffect, useState, useRef, useMemo, useCallback, useContext } from 'react';
 import Hero from '../components/Hero';
 import Row from '../components/Row';
 import PlatformRow from '../components/PlatformRow';
@@ -10,364 +10,177 @@ import EmptyState from '../components/MiyoroEmptyStates';
 import { LoadingButton } from '../components/MiyoroSpinner';
 import {
   fetchTrendingAnime,
-  fetchNewlyAddedAnime,
-  fetchAnimeByGenre,
-  fetchAnimeByTag,
   fetchTopRatedAnime,
-  fetchTop100Anime
 } from '../api/anilist';
 import {
   fetchTrending,
   fetchTop10,
   fetchMovieTop10,
   fetchTopRatedTV,
-  fetchDetails,
-  fetchByGenre,
-  fetchTVByGenre,
   fetchAllTimeFavorites,
-  preloadLogosForItems,
-  preloadImageUrls,
-  getCachedLogo,
-  resolveLogo,
-  IMAGE_BASE_URL,
-  IMAGE_BASE_URL_W500
 } from '../api/tmdb';
 import { dedupeItems } from '../utils/dedupe';
-import { preloadHeroAmbientColors } from '../utils/ambientColor';
+import { computeLandscapeRowMetrics, estimateAvailableRowWidth } from '../utils/rowLayout';
+import {
+  getRailPreloadRootMargin,
+  isDocumentHidden,
+} from '../utils/networkPriority';
+import {
+  preloadHomeData,
+  loadTabInitialData,
+  getCachedTabInitialData,
+  subscribeTabUpdates,
+  normalizeHomeTab,
+  getCachedRail,
+  setCachedRail,
+  loadRailOnDemand,
+  getTmdbGenre,
+  getTmdbTVGenre,
+  getAnilistGenre,
+  getAnilistTag,
+  mix,
+  safeFetch,
+  type TabInitialData,
+} from '../utils/homeLoader';
 
-// Cache objects to prevent repeated loading / refetching ("not loading every time")
-let cachedInitialBatch: any = null;
-let initialBatchPromise: Promise<any> | null = null;
-let remainingRailsPreloaded = false;
-const railCache: Record<string, any[]> = {};
-const tmdbGenreCache: Record<number, Promise<any>> = {};
-const tmdbTVGenreCache: Record<number, Promise<any>> = {};
-const anilistGenreCache: Record<string, Promise<any>> = {};
-const anilistTagCache: Record<string, Promise<any>> = {};
+export { preloadHomeData };
 
-const safeFetch = async (promiseFn: () => Promise<any>) => {
-  try {
-    return await promiseFn();
-  } catch (e) {
-    console.error("Safe fetch failed:", e);
-    return { results: [] };
-  }
+interface HomeRuntimeContextValue {
+  isActive: boolean;
+  initialDataReady: boolean;
+}
+
+const HomeActiveContext = React.createContext<HomeRuntimeContextValue>({
+  isActive: true,
+  initialDataReady: true,
+});
+
+/**
+ * Determines whether a LazyRail is eligible to activate its IntersectionObserver / on-demand fetch.
+ * Non-critical and unloaded rails wait until initial active-tab data has settled so tall viewports
+ * never trigger Row 3+ catalog requests or race duplicate work during cold startup.
+ */
+export const shouldActivateLazyRailObserver = (params: {
+  isHomeActive: boolean;
+  initialDataReady: boolean;
+  hasItems: boolean;
+}): boolean => {
+  return params.isHomeActive && params.initialDataReady && !params.hasItems;
 };
 
-const getTmdbGenre = (genreId: number) => {
-  if (!tmdbGenreCache[genreId]) {
-    tmdbGenreCache[genreId] = safeFetch(() => fetchByGenre(genreId));
-  }
-  return tmdbGenreCache[genreId];
-};
-
-const getTmdbTVGenre = (genreId: number) => {
-  if (!tmdbTVGenreCache[genreId]) {
-    tmdbTVGenreCache[genreId] = safeFetch(() => fetchTVByGenre(genreId));
-  }
-  return tmdbTVGenreCache[genreId];
-};
-
-const getAnilistGenre = (genre: string) => {
-  if (!anilistGenreCache[genre]) {
-    anilistGenreCache[genre] = safeFetch(() => fetchAnimeByGenre(genre, 15));
-  }
-  return anilistGenreCache[genre];
-};
-
-const getAnilistTag = (tag: string) => {
-  if (!anilistTagCache[tag]) {
-    anilistTagCache[tag] = safeFetch(() => fetchAnimeByTag(tag, 15));
-  }
-  return anilistTagCache[tag];
-};
-
-const mix = (tmdb: any[], anilist: any[]) => {
-  const merged: any[] = [];
-  const cleanTmdb = dedupeItems(tmdb || []);
-  const cleanAnilist = dedupeItems(anilist || []);
-  const max = Math.max(cleanTmdb.length, cleanAnilist.length);
-  for (let i = 0; i < max; i++) {
-    if (cleanTmdb[i]) merged.push(cleanTmdb[i]);
-    if (cleanAnilist[i]) merged.push(cleanAnilist[i]);
-  }
-  return dedupeItems(merged);
-};
-
-// Initial lightweight critical batch: Hero items, Trending Now (top10), Suggested, Masterpieces for Home, TV, Movies, and Anime
-export const preloadHomeData = async (): Promise<any> => {
-  if (cachedInitialBatch) return cachedInitialBatch;
-  if (initialBatchPromise) return initialBatchPromise;
-
-  initialBatchPromise = (async () => {
-    try {
-      const [
-        trendingData,
-        top10Data,
-        movieTop10Data,
-        topRatedMoviesData,
-        topRatedTVData,
-        trendingAnimeData,
-        newlyAddedAnimeData,
-        topRatedAnimeData,
-        top100AnimeData
-      ] = await Promise.all([
-        safeFetch(() => fetchTrending()),
-        safeFetch(() => fetchTop10()),
-        safeFetch(() => fetchMovieTop10()),
-        safeFetch(() => fetchAllTimeFavorites()),
-        safeFetch(() => fetchTopRatedTV()),
-        safeFetch(() => fetchTrendingAnime(15)),
-        safeFetch(() => fetchNewlyAddedAnime(15)),
-        safeFetch(() => fetchTopRatedAnime(35)),
-        safeFetch(() => fetchTop100Anime(30))
-      ]);
-
-      // 1. Anime Pool
-      const animePool = dedupeItems([
-        ...(trendingAnimeData.results || []),
-        ...(newlyAddedAnimeData.results || [])
-      ]).filter((a: any) => !(a.title && a.title.toLowerCase().includes('polar opposite')));
-      const animeHeroPool = animePool.slice(0, 6);
-
-      // 2. TV Pool
-      const filteredTvTop10 = (top10Data.results || []).filter((item: any) => {
-        const title = item.title || item.name || '';
-        return title !== 'Tagesschau' && title !== 'Paradise Hotel';
-      });
-      const tvTrending = (trendingData.results || []).filter((i: any) => (i.media_type === 'tv' || i.first_air_date) && i.id);
-      const tvPool = dedupeItems([
-        ...filteredTvTop10,
-        ...tvTrending,
-        ...(topRatedTVData.results || [])
-      ]).filter((item: any) => Boolean(item.backdrop_path));
-      const tvHeroPool = tvPool.slice(0, 6);
-
-      // 3. Movies Pool
-      const movieTrending = (trendingData.results || []).filter((i: any) => (i.media_type === 'movie' || i.release_date) && i.id);
-      const moviePool = dedupeItems([
-        ...(movieTop10Data.results || []),
-        ...movieTrending,
-        ...(topRatedMoviesData.results || [])
-      ]).filter((item: any) => Boolean(item.backdrop_path));
-      const movieHeroPool = moviePool.slice(0, 6);
-
-      // 4. Mixed Home Hero (2 anime + 2 TV + 2 movie, shuffled)
-      const selectedAnime = animePool.slice(0, 2);
-      const selectedTv = tvPool.slice(0, 2);
-      const selectedMovie = moviePool.slice(0, 2);
-      const combinedHeroItems = [...selectedAnime, ...selectedTv, ...selectedMovie];
-      for (let i = combinedHeroItems.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [combinedHeroItems[i], combinedHeroItems[j]] = [combinedHeroItems[j], combinedHeroItems[i]];
-      }
-
-      // Fetch details in parallel for TV & Movies heroes, and resolve logos for anime heroes
-      const [detailedHomeHero, detailedTvHero, detailedMovieHero] = await Promise.all([
-        Promise.all(
-          combinedHeroItems.map(async (item: any) => {
-            if (item.source === 'anilist') {
-              try {
-                const logo = await resolveLogo(item);
-                if (logo) item.logo_path = logo;
-              } catch {}
-              return item;
-            }
-            try {
-              return await fetchDetails(item.id, item.media_type || (item.first_air_date ? 'tv' : 'movie'));
-            } catch {
-              return item;
-            }
-          })
-        ),
-        Promise.all(
-          tvHeroPool.map(async (item: any) => {
-            try {
-              return await fetchDetails(item.id, 'tv');
-            } catch {
-              return item;
-            }
-          })
-        ),
-        Promise.all(
-          movieHeroPool.map(async (item: any) => {
-            try {
-              return await fetchDetails(item.id, 'movie');
-            } catch {
-              return item;
-            }
-          })
-        )
-      ]);
-      const detailedAnimeHero = await Promise.all(
-        animeHeroPool.map(async (item: any) => {
-          try {
-            const logo = await resolveLogo(item);
-            if (logo) item.logo_path = logo;
-          } catch {}
-          return item;
-        })
-      );
-
-      // Populate rails
-      const top10 = mix(filteredTvTop10, trendingAnimeData.results || []).slice(0, 10);
-      const trending = dedupeItems(trendingData.results || []);
-      const topRated = mix(topRatedMoviesData.results || [], topRatedAnimeData.results || []);
-
-      // Home Rails
-      railCache['top10'] = top10;
-      railCache['trending'] = trending;
-      railCache['topRated'] = topRated;
-
-      // TV Shows Rails
-      railCache['shows_top10'] = filteredTvTop10.slice(0, 10);
-      railCache['shows_suggested'] = dedupeItems(tvPool).slice(2, 18);
-      railCache['shows_top_rated'] = dedupeItems(topRatedTVData.results || []);
-
-      // Movies Rails
-      railCache['movies_top10'] = dedupeItems(movieTop10Data.results || []).slice(0, 10);
-      railCache['movies_suggested'] = dedupeItems(moviePool).slice(2, 18);
-      railCache['movies_top_rated'] = dedupeItems(topRatedMoviesData.results || []);
-
-      // Anime Rails
-      const animeTop10List = dedupeItems(trendingAnimeData.results || []).slice(0, 10);
-      const top10AnimeIds = new Set(animeTop10List.map((i: any) => i.id));
-
-      railCache['anime_top10'] = animeTop10List;
-      railCache['anime_suggested'] = dedupeItems(top100AnimeData.results || []);
-
-      // For Anime Masterpieces & Hall of Fame: start from where the results of the Top 10 anime end
-      const allTopRatedAnime = dedupeItems(topRatedAnimeData.results || []);
-      const masterpiecesAfterTop10 = allTopRatedAnime.slice(10).filter((i: any) => !top10AnimeIds.has(i.id));
-      railCache['anime_top_rated'] = masterpiecesAfterTop10.length > 0
-        ? masterpiecesAfterTop10
-        : allTopRatedAnime.filter((i: any) => !top10AnimeIds.has(i.id));
-
-      const initialData = {
-        heroItems: detailedHomeHero,
-        heroShows: detailedTvHero,
-        heroMovies: detailedMovieHero,
-        heroAnime: detailedAnimeHero,
-        top10,
-        trending,
-        topRated,
-        shows_top10: railCache['shows_top10'],
-        shows_suggested: railCache['shows_suggested'],
-        shows_top_rated: railCache['shows_top_rated'],
-        movies_top10: railCache['movies_top10'],
-        movies_suggested: railCache['movies_suggested'],
-        movies_top_rated: railCache['movies_top_rated'],
-        anime_top10: railCache['anime_top10'],
-        anime_suggested: railCache['anime_suggested'],
-        anime_top_rated: railCache['anime_top_rated']
-      };
-
-      cachedInitialBatch = initialData;
-
-      // Warm logos & ambient colors in background for all hero entries
-      const allHeroItems = [
-        ...detailedHomeHero,
-        ...detailedTvHero,
-        ...detailedMovieHero,
-        ...detailedAnimeHero
-      ];
-      Promise.all([
-        preloadLogosForItems(allHeroItems),
-        preloadHeroAmbientColors(allHeroItems)
-      ]).catch(() => {});
-
-      const criticalImageUrls: (string | null | undefined)[] = [];
-      for (const h of allHeroItems.slice(0, 12)) {
-        if (h?.backdrop_path) {
-          criticalImageUrls.push(
-            h.backdrop_path.startsWith('http') ? h.backdrop_path : `${IMAGE_BASE_URL}${h.backdrop_path}`
-          );
-        }
-        criticalImageUrls.push(getCachedLogo(h));
-        if (h?.poster_path) {
-          criticalImageUrls.push(
-            h.poster_path.startsWith('http') ? h.poster_path : `${IMAGE_BASE_URL_W500}${h.poster_path}`
-          );
-        }
-      }
-      preloadImageUrls(criticalImageUrls, 600).catch(() => {});
-
-      return initialData;
-    } catch (err) {
-      console.error("Failed to load initial Home data", err);
-      return null;
-    } finally {
-      initialBatchPromise = null;
-    }
-  })();
-
-  return initialBatchPromise;
-};
-
-// Lazy loaded individual rail: renders real Row if cached/loaded and near viewport, otherwise lightweight placeholder / skeleton
+// Lazy loaded individual rail: loads strictly on demand near viewport, reuses cache, pauses when hidden/inactive
 interface LazyRailProps {
   title: string;
   railKey: string;
   isTop10?: boolean;
+  isFirstRow?: boolean;
   eager?: boolean;
   loadItems: () => Promise<any[]>;
   initialItems?: any[];
 }
 
-const railPromises: Record<string, Promise<any[]>> = {};
+const LazyRail = React.memo(function LazyRail({
+  title,
+  railKey,
+  isTop10 = false,
+  isFirstRow = false,
+  eager = false,
+  loadItems,
+  initialItems,
+}: LazyRailProps) {
+  const { isActive: isHomeActive, initialDataReady } = useContext(HomeActiveContext);
 
-const LazyRail = React.memo(function LazyRail({ title, railKey, isTop10 = false, eager = false, loadItems, initialItems }: LazyRailProps) {
   const [items, setItems] = useState<any[] | null>(() => {
     if (initialItems && initialItems.length > 0) {
-      railCache[railKey] = initialItems;
+      setCachedRail(railKey, initialItems);
       return initialItems;
     }
-    return railCache[railKey] || null;
+    return getCachedRail(railKey);
   });
 
   const [isNearViewport, setIsNearViewport] = useState<boolean>(eager);
   const containerRef = useRef<HTMLDivElement>(null);
   const isFetchingRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const pendingLoadWhenVisibleRef = useRef(false);
   const loadItemsRef = useRef(loadItems);
   loadItemsRef.current = loadItems;
 
   useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (initialItems && initialItems.length > 0) {
-      railCache[railKey] = initialItems;
-      setItems(initialItems);
+      setCachedRail(railKey, initialItems);
+      setItems((prev) => (prev === initialItems ? prev : initialItems));
     }
   }, [initialItems, railKey]);
 
   const triggerLoad = useCallback(() => {
-    if (railCache[railKey] && railCache[railKey].length > 0) {
-      setItems(railCache[railKey]);
+    const cached = getCachedRail(railKey);
+    if (cached && cached.length > 0) {
+      setItems((prev) => (prev === cached ? prev : cached));
+      return;
+    }
+    if (!isHomeActive || !initialDataReady || isDocumentHidden()) {
+      pendingLoadWhenVisibleRef.current = true;
       return;
     }
     if (isFetchingRef.current) return;
     isFetchingRef.current = true;
+    pendingLoadWhenVisibleRef.current = false;
 
-    if (!railPromises[railKey]) {
-      railPromises[railKey] = loadItemsRef.current()
-        .then((res) => {
-          railCache[railKey] = res || [];
-          return res || [];
-        })
-        .catch((err) => {
-          console.error(`Failed loading rail ${railKey}:`, err);
-          return [];
-        });
-    }
-
-    railPromises[railKey].then((res) => {
-      setItems(res);
+    loadRailOnDemand(railKey, () => loadItemsRef.current()).then((res) => {
+      if (isMountedRef.current) {
+        setItems(res);
+      }
       isFetchingRef.current = false;
     });
-  }, [railKey]);
+  }, [railKey, isHomeActive, initialDataReady]);
+
+  // Resume deferred rail load when tab becomes active, initial data becomes ready, or document becomes visible again
+  useEffect(() => {
+    if (!isHomeActive || !initialDataReady) return;
+
+    if (pendingLoadWhenVisibleRef.current && !isDocumentHidden()) {
+      triggerLoad();
+    }
+
+    const handleVisibilityChange = () => {
+      if (!isDocumentHidden() && pendingLoadWhenVisibleRef.current) {
+        triggerLoad();
+      }
+    };
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      return () => {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      };
+    }
+  }, [isHomeActive, initialDataReady, triggerLoad]);
 
   useEffect(() => {
-    if (isNearViewport && items && items.length > 0) return;
-    if (isNearViewport && railCache[railKey] && railCache[railKey].length > 0) {
-      setItems(railCache[railKey]);
+    const hasItems = Boolean(items && items.length > 0);
+    if (isNearViewport && hasItems) return;
+
+    const cached = getCachedRail(railKey);
+    if (isNearViewport && cached && cached.length > 0) {
+      setItems((prev) => (prev === cached ? prev : cached));
+      return;
+    }
+
+    if (
+      !shouldActivateLazyRailObserver({
+        isHomeActive,
+        initialDataReady,
+        hasItems,
+      })
+    ) {
       return;
     }
 
@@ -377,34 +190,47 @@ const LazyRail = React.memo(function LazyRail({ title, railKey, isTop10 = false,
       return;
     }
 
+    const rootMargin = getRailPreloadRootMargin();
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries[0]?.isIntersecting) {
           setIsNearViewport(true);
-          triggerLoad();
+          if (isDocumentHidden()) {
+            pendingLoadWhenVisibleRef.current = true;
+          } else {
+            triggerLoad();
+          }
           observer.disconnect();
         }
       },
-      { rootMargin: '600px 0px' }
+      { rootMargin }
     );
 
     observer.observe(node);
     return () => {
       observer.disconnect();
     };
-  }, [railKey, triggerLoad, items, isNearViewport]);
+  }, [railKey, triggerLoad, items, isNearViewport, isHomeActive, initialDataReady]);
 
   if (!isNearViewport) {
     return <div ref={containerRef} className="w-full min-h-[250px]" aria-hidden="true" />;
   }
 
   if (items && items.length > 0) {
-    return <Row title={title} items={items} isTop10={isTop10} />;
+    return <Row title={title} items={items} isTop10={isTop10} isFirstRow={isFirstRow} />;
   }
 
   // Loading skeleton placeholder:
   // Trending Now has portrait posters -> use the portrait SkeletonRow from MiyoroSkeletons
-  // Other rails have landscape cards -> use LandscapeSkeletonSection + LandscapeSkeletonRow with real width (300) and gap (16)
+  // Other rails have landscape cards -> mirror exact responsive column count (4 on >=1280px, 3 on 1024-1279, 2 on 768-1023)
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
+  const skeletonMetrics = computeLandscapeRowMetrics(estimateAvailableRowWidth(vw), vw);
+  const skeletonCols = skeletonMetrics.columns;
+  const skeletonCardWidth =
+    skeletonCols > 0
+      ? `calc((100% - ${(skeletonCols - 1) * skeletonMetrics.gap}px) / ${skeletonCols})`
+      : skeletonMetrics.cardWidth;
+
   return (
     <div ref={containerRef} className="pl-6 md:pl-12 pr-6 md:pr-12">
       {isTop10 ? (
@@ -413,7 +239,11 @@ const LazyRail = React.memo(function LazyRail({ title, railKey, isTop10 = false,
         </LandscapeSkeletonSection>
       ) : (
         <LandscapeSkeletonSection>
-          <LandscapeSkeletonRow count={6} cardWidth={250} gap={12} />
+          <LandscapeSkeletonRow
+            count={skeletonCols || 4}
+            cardWidth={skeletonCardWidth}
+            gap={skeletonMetrics.gap}
+          />
         </LandscapeSkeletonSection>
       )}
     </div>
@@ -435,6 +265,9 @@ interface HomeProps {
 }
 
 export default function Home({ typeFilter, isActive = true, onSplashFinish }: HomeProps = {}) {
+  const activeTab = normalizeHomeTab(typeFilter);
+  const cachedTabData = getCachedTabInitialData(activeTab);
+
   // Only ever show LogoReveal on initial cold landing directly on /home if never seen in session
   const isHomeVisit = isActive && (!typeFilter || window.location.pathname === '/home');
   const shouldReveal = isHomeVisit && !hasShownHomeReveal;
@@ -443,17 +276,20 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
   const [overlayFading, setOverlayFading] = useState(false);
   const [revealRound, setRevealRound] = useState(0);
 
-  const [homeReady, setHomeReady] = useState(Boolean(cachedInitialBatch));
-  const homeReadyRef = useRef(Boolean(cachedInitialBatch));
+  const [homeReady, setHomeReady] = useState(Boolean(cachedTabData));
+  const homeReadyRef = useRef(Boolean(cachedTabData));
   const [loadError, setLoadError] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
 
-  const [initialData, setInitialData] = useState<any>(cachedInitialBatch || {
-    heroItems: [],
-    trending: [],
-    top10: [],
-    topRated: []
-  });
+  const [initialData, setInitialData] = useState<TabInitialData>(
+    cachedTabData || {
+      tab: activeTab,
+      heroItems: [],
+      trending: [],
+      top10: [],
+      topRated: [],
+    }
+  );
 
   const handleRevealDone = () => {
     if (homeReadyRef.current) {
@@ -483,16 +319,35 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
     return () => clearTimeout(safetyTimer);
   }, [showOverlay, onSplashFinish]);
 
+  // Subscribe to progressive Hero Slide 0 enrichment and independent early feed updates for the active tab
+  useEffect(() => {
+    return subscribeTabUpdates(activeTab, (updated) => {
+      setInitialData((prev) => ({
+        ...prev,
+        ...updated,
+        heroItems: updated.heroItems.length > 0 ? updated.heroItems : prev.heroItems,
+      }));
+    });
+  }, [activeTab]);
+
   const loadInitial = useCallback(() => {
-    if (cachedInitialBatch) {
-      setInitialData(cachedInitialBatch);
+    if (!isActive) return;
+
+    const cached = getCachedTabInitialData(activeTab);
+    if (cached) {
+      setInitialData(cached);
+      setLoadError(false);
       homeReadyRef.current = true;
       setHomeReady(true);
+      // Ensure Slide 0 enrichment runs once if this tab was previously hover-warmed without enrichment
+      void loadTabInitialData(activeTab, { enrichActiveHero: true });
       return;
     }
 
-    preloadHomeData()
+    let cancelled = false;
+    loadTabInitialData(activeTab)
       .then((loaded) => {
+        if (cancelled) return;
         if (loaded) {
           setInitialData(loaded);
           setLoadError(false);
@@ -501,23 +356,29 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
         }
       })
       .catch((err) => {
-        console.error('Failed to load initial Home data:', err);
+        if (cancelled) return;
+        console.error(`Failed to load initial data for tab "${activeTab}":`, err);
         setLoadError(true);
       })
       .finally(() => {
+        if (cancelled) return;
         homeReadyRef.current = true;
         setHomeReady(true);
       });
-  }, []);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, isActive]);
 
   useEffect(() => {
-    loadInitial();
+    return loadInitial();
   }, [loadInitial]);
 
   const handleRetry = () => {
     setIsRetrying(true);
     setLoadError(false);
-    preloadHomeData()
+    loadTabInitialData(activeTab)
       .then((loaded) => {
         if (loaded) {
           setInitialData(loaded);
@@ -537,107 +398,24 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
   };
 
   const heroItems = useMemo(() => {
-    if (!initialData) return [];
-    if (typeFilter === 'shows') {
-      if (initialData.heroShows && initialData.heroShows.length > 0) {
-        return initialData.heroShows;
-      }
-      const shows = (initialData.heroItems || []).filter(
-        (i: any) => i.media_type === 'tv' || i.first_air_date || i.number_of_seasons
-      );
-      return shows.length > 0 ? shows : initialData.heroItems || [];
-    }
-    if (typeFilter === 'movies') {
-      if (initialData.heroMovies && initialData.heroMovies.length > 0) {
-        return initialData.heroMovies;
-      }
-      const movies = (initialData.heroItems || []).filter(
-        (i: any) => i.media_type === 'movie' || i.release_date
-      );
-      return movies.length > 0 ? movies : initialData.heroItems || [];
-    }
-    if (typeFilter === 'anime') {
-      if (initialData.heroAnime && initialData.heroAnime.length > 0) {
-        return initialData.heroAnime;
-      }
-      const animes = (initialData.heroItems || []).filter(
-        (i: any) => i.source === 'anilist' || i.anime_format
-      );
-      return animes.length > 0 ? animes : initialData.heroItems || [];
-    }
-    return initialData.heroItems || [];
-  }, [initialData, typeFilter]);
+    return initialData?.heroItems || [];
+  }, [initialData]);
 
-  // Gentle background preloader: after initial fold loads, sequentially warm remaining rails
-  useEffect(() => {
-    if (!homeReady || loadError || remainingRailsPreloaded) return;
+  // Keep Row 2 ("Suggested For You") initialItems reference stable across Hero enrichment & unrelated Home rerenders
+  const suggestedTrendingItems = useMemo(() => {
+    return initialData.trending && initialData.trending.length > 0
+      ? initialData.trending.slice(4)
+      : undefined;
+  }, [initialData.trending]);
 
-    const remainingLoaders = [
-      // TV categories
-      () => getTmdbTVGenre(18).then(t => { railCache['shows_drama'] = dedupeItems(t.results || []); }),
-      () => getTmdbTVGenre(80).then(t => { railCache['shows_crime'] = dedupeItems(t.results || []); }),
-      () => getTmdbTVGenre(10765).then(t => { railCache['shows_scifi'] = dedupeItems(t.results || []); }),
-      () => getTmdbTVGenre(10759).then(t => { railCache['shows_action'] = dedupeItems(t.results || []); }),
-      () => getTmdbTVGenre(35).then(t => { railCache['shows_comedy'] = dedupeItems(t.results || []); }),
-      () => getTmdbTVGenre(9648).then(t => { railCache['shows_mystery'] = dedupeItems(t.results || []); }),
-      () => getTmdbTVGenre(99).then(t => { railCache['shows_documentary'] = dedupeItems(t.results || []); }),
-      () => getTmdbTVGenre(16).then(t => { railCache['shows_animation'] = dedupeItems(t.results || []); }),
-      // Movie categories
-      () => getTmdbGenre(28).then(t => { railCache['movies_action'] = dedupeItems(t.results || []); }),
-      () => getTmdbGenre(12).then(t => { railCache['movies_adventure'] = dedupeItems(t.results || []); }),
-      () => getTmdbGenre(878).then(t => { railCache['movies_scifi'] = dedupeItems(t.results || []); }),
-      () => getTmdbGenre(53).then(t => { railCache['movies_thriller'] = dedupeItems(t.results || []); }),
-      () => getTmdbGenre(27).then(t => { railCache['movies_horror'] = dedupeItems(t.results || []); }),
-      () => getTmdbGenre(80).then(t => { railCache['movies_crime'] = dedupeItems(t.results || []); }),
-      () => getTmdbGenre(35).then(t => { railCache['movies_comedy'] = dedupeItems(t.results || []); }),
-      () => getTmdbGenre(10749).then(t => { railCache['movies_romance'] = dedupeItems(t.results || []); }),
-      () => getTmdbGenre(18).then(t => { railCache['movies_drama'] = dedupeItems(t.results || []); }),
-      () => getTmdbGenre(14).then(t => { railCache['movies_fantasy'] = dedupeItems(t.results || []); }),
-      // Anime categories
-      () => getAnilistGenre('Action').then(a => { railCache['anime_action'] = dedupeItems(a.results || []); }),
-      () => getAnilistTag('Isekai').then(a => { railCache['anime_isekai'] = dedupeItems(a.results || []); }),
-      () => getAnilistGenre('Supernatural').then(a => { railCache['anime_supernatural'] = dedupeItems(a.results || []); }),
-      () => getAnilistGenre('Psychological').then(a => { railCache['anime_psychological'] = dedupeItems(a.results || []); }),
-      () => getAnilistGenre('Mecha').then(a => { railCache['anime_mecha'] = dedupeItems(a.results || []); }),
-      () => getAnilistGenre('Slice of Life').then(a => { railCache['anime_slice_of_life'] = dedupeItems(a.results || []); }),
-      () => getAnilistGenre('Romance').then(a => { railCache['anime_romance'] = dedupeItems(a.results || []); }),
-      () => getAnilistTag('School').then(a => { railCache['anime_school'] = dedupeItems(a.results || []); }),
-      // Home mixed categories
-      () => Promise.all([getTmdbGenre(28), getAnilistGenre('Action')]).then(([t, a]) => { railCache['action'] = mix(t.results, a.results); }),
-      () => Promise.all([getTmdbGenre(12), getAnilistGenre('Adventure')]).then(([t, a]) => { railCache['adventure'] = mix(t.results, a.results); }),
-      () => Promise.all([getTmdbGenre(878), getAnilistGenre('Sci-Fi')]).then(([t, a]) => { railCache['scifi'] = mix(t.results, a.results); }),
-      () => Promise.all([getTmdbGenre(27), getAnilistGenre('Horror')]).then(([t, a]) => { railCache['horror'] = mix(t.results, a.results); }),
-      () => Promise.all([getTmdbGenre(35), getAnilistGenre('Comedy')]).then(([t, a]) => { railCache['comedy'] = mix(t.results, a.results); }),
-      () => Promise.all([getTmdbGenre(10749), getAnilistGenre('Romance')]).then(([t, a]) => { railCache['romance'] = mix(t.results, a.results); }),
-      () => Promise.all([getTmdbGenre(18), getAnilistGenre('Drama')]).then(([t, a]) => { railCache['drama'] = mix(t.results, a.results); }),
-      () => Promise.all([getTmdbGenre(99), getAnilistGenre('Drama')]).then(([t, a]) => { railCache['documentary'] = mix(t.results, a.results?.slice(6)); }),
-      () => Promise.all([getTmdbGenre(10402), getAnilistGenre('Music')]).then(([t, a]) => { railCache['music'] = mix(t.results, a.results); })
-    ];
-
-    let timerId: any = null;
-    let step = 0;
-
-    const runNext = () => {
-      if (step >= remainingLoaders.length) {
-        remainingRailsPreloaded = true;
-        return;
-      }
-      const loader = remainingLoaders[step];
-      step++;
-      loader().catch(() => {}).finally(() => {
-        timerId = setTimeout(runNext, 350);
-      });
-    };
-
-    timerId = setTimeout(runNext, 400);
-
-    return () => {
-      if (timerId) clearTimeout(timerId);
-    };
-  }, [homeReady, loadError]);
+  const homeContextValue = useMemo<HomeRuntimeContextValue>(
+    () => ({ isActive, initialDataReady: homeReady }),
+    [isActive, homeReady]
+  );
 
   return (
-    <div className={`min-h-screen bg-transparent pb-20 font-sans w-full ${isActive ? 'block' : 'hidden'}`}>
+    <HomeActiveContext.Provider value={homeContextValue}>
+      <div className={`min-h-screen bg-transparent pb-20 font-sans w-full ${isActive ? 'block' : 'hidden'}`}>
       {/* 1. Full-screen LogoReveal Overlay on /home */}
       {isActive && showOverlay && (
         <div 
@@ -688,6 +466,7 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
                   title="Trending Now in TV"
                   railKey="shows_top10"
                   isTop10={true}
+                  isFirstRow={true}
                   eager={true}
                   initialItems={initialData.shows_top10}
                   loadItems={async () => {
@@ -791,6 +570,7 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
                   title="Trending Now in Movies"
                   railKey="movies_top10"
                   isTop10={true}
+                  isFirstRow={true}
                   eager={true}
                   initialItems={initialData.movies_top10}
                   loadItems={async () => {
@@ -923,10 +703,11 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
                   title="Top 10 Trending Anime"
                   railKey="anime_top10"
                   isTop10={true}
+                  isFirstRow={true}
                   eager={true}
                   initialItems={initialData.anime_top10}
                   loadItems={async () => {
-                    const a = await safeFetch(() => fetchTrendingAnime(15));
+                    const a = await safeFetch(() => fetchTrendingAnime(15, true));
                     return dedupeItems(a.results || []).slice(0, 10);
                   }}
                 />
@@ -936,8 +717,8 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
                   eager={true}
                   initialItems={initialData.anime_suggested}
                   loadItems={async () => {
-                    const a = await safeFetch(() => fetchTop100Anime(30));
-                    return dedupeItems(a.results || []);
+                    const a = await safeFetch(() => fetchTopRatedAnime(35, true));
+                    return dedupeItems(a.results || []).slice(0, 30);
                   }}
                 />
                 <LazyRail
@@ -946,8 +727,8 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
                   initialItems={initialData.anime_top_rated}
                   loadItems={async () => {
                     const [top10Res, topRatedRes] = await Promise.all([
-                      safeFetch(() => fetchTrendingAnime(15)),
-                      safeFetch(() => fetchTopRatedAnime(35))
+                      safeFetch(() => fetchTrendingAnime(15, true)),
+                      safeFetch(() => fetchTopRatedAnime(35, true))
                     ]);
                     const top10List = dedupeItems(top10Res.results || []).slice(0, 10);
                     const top10Ids = new Set(top10List.map((i: any) => i.id));
@@ -1062,10 +843,11 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
                   title="Trending Now"
                   railKey="top10"
                   isTop10={true}
+                  isFirstRow={true}
                   eager={true}
                   initialItems={initialData.top10}
                   loadItems={async () => {
-                    const [t, a] = await Promise.all([safeFetch(fetchTop10), safeFetch(() => fetchTrendingAnime(15))]);
+                    const [t, a] = await Promise.all([safeFetch(fetchTop10), safeFetch(() => fetchTrendingAnime(15, true))]);
                     const filtered = (t.results || []).filter((item: any) => {
                       const title = item.title || item.name || '';
                       return title !== 'Tagesschau' && title !== 'Paradise Hotel';
@@ -1079,7 +861,7 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
                   title="Suggested For You"
                   railKey="trending"
                   eager={true}
-                  initialItems={initialData.trending?.slice(4)}
+                  initialItems={suggestedTrendingItems}
                   loadItems={async () => {
                     const t = await safeFetch(fetchTrending);
                     return dedupeItems(t.results || []).slice(4);
@@ -1092,7 +874,7 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
                   railKey="topRated"
                   initialItems={initialData.topRated}
                   loadItems={async () => {
-                    const [t, a] = await Promise.all([safeFetch(fetchAllTimeFavorites), safeFetch(() => fetchTopRatedAnime(15))]);
+                    const [t, a] = await Promise.all([safeFetch(fetchAllTimeFavorites), safeFetch(() => fetchTopRatedAnime(15, true))]);
                     return mix(t.results, a.results);
                   }}
                 />
@@ -1314,6 +1096,7 @@ export default function Home({ typeFilter, isActive = true, onSplashFinish }: Ho
           </div>
         </>
       )}
-    </div>
+      </div>
+    </HomeActiveContext.Provider>
   );
 }

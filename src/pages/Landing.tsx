@@ -1,9 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { useNavigate } from 'react-router-dom';
-import { fetchTop10, IMAGE_BASE_URL_W500, fetchTrending, preloadImageUrls } from '../api/tmdb';
+import { fetchTop10, IMAGE_BASE_URL_W500, fetchTrending } from '../api/tmdb';
 import { fetchTrendingAnime } from '../api/anilist';
-import { preloadHomeData } from './Home';
 import { useAuth } from '../contexts/AuthContext';
 import { MiyoroSpinner } from '../components/MiyoroSpinner';
 import { MiyoroWordmark } from '../components/MiyoroWordmark';
@@ -18,11 +17,61 @@ const GoogleIcon = ({ className }: { className?: string }) => (
   </svg>
 );
 
+export const LANDING_EAGER_POSTERS_PER_COLUMN = 3;
+
+export const getLandingVisibleColumnCount = (viewportWidth: number): number => {
+  if (viewportWidth >= 1024) return 4;
+  if (viewportWidth >= 768) return 3;
+  return 2;
+};
+
+/**
+ * Determines whether a poster in `duplicatedCol` is initially visible at t=0.
+ * When animation is enabled, columns animating `['0%', '-50%']` (even indices) show `0 .. eagerCount-1` first,
+ * while columns animating `['-50%', '0%']` (odd indices) start shifted by half the strip so their initially
+ * visible posters are `colLength .. colLength + eagerCount - 1`.
+ * When `prefersReducedMotion` is enabled, animations are disabled so all columns sit statically at `0%`.
+ */
+export const isLandingPosterInitiallyVisible = (
+  columnIndex: number,
+  posterIndexInDuplicatedCol: number,
+  uniqueColumnLength: number,
+  eagerCount: number = LANDING_EAGER_POSTERS_PER_COLUMN,
+  prefersReducedMotion: boolean = false
+): boolean => {
+  if (uniqueColumnLength <= 0 || eagerCount <= 0) return false;
+  const effectiveEager = Math.min(eagerCount, uniqueColumnLength);
+  const startsAtHalfOffset = !prefersReducedMotion && columnIndex % 2 === 1;
+  const startIdx = startsAtHalfOffset ? uniqueColumnLength : 0;
+  return (
+    posterIndexInDuplicatedCol >= startIdx &&
+    posterIndexInDuplicatedCol < startIdx + effectiveEager
+  );
+};
+
+const useLandingVisibleColumns = (): number => {
+  const [columnCount, setColumnCount] = useState<number>(() =>
+    typeof window !== 'undefined' ? getLandingVisibleColumnCount(window.innerWidth) : 4
+  );
+
+  useEffect(() => {
+    const handleResize = () => {
+      const next = getLandingVisibleColumnCount(window.innerWidth);
+      setColumnCount((prev) => (prev !== next ? next : prev));
+    };
+    window.addEventListener('resize', handleResize, { passive: true });
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  return columnCount;
+};
+
 const CinematicPosterWall = ({ posters }: { posters: any[] }) => {
   const prefersReducedMotion = useReducedMotion();
+  const visibleColumnCount = useLandingVisibleColumns();
 
-  const cols = [[], [], [], []] as any[][];
-  posters.forEach((p, i) => cols[i % 4].push(p));
+  const cols: any[][] = Array.from({ length: visibleColumnCount }, () => []);
+  posters.forEach((p, i) => cols[i % visibleColumnCount].push(p));
 
   const durations = [45, 60, 50, 65];
   const directions = [
@@ -37,7 +86,7 @@ const CinematicPosterWall = ({ posters }: { posters: any[] }) => {
       {cols.map((col, i) => {
         const duplicatedCol = [...col, ...col];
         return (
-          <div key={i} className={`flex-1 flex flex-col gap-3 md:gap-4 lg:gap-6 ${i > 1 ? 'hidden md:flex' : ''} ${i > 2 ? 'hidden lg:flex' : ''}`}>
+          <div key={i} className="flex-1 flex flex-col gap-3 md:gap-4 lg:gap-6">
             <motion.div
               className="flex flex-col gap-3 md:gap-4 lg:gap-6"
               animate={prefersReducedMotion ? {} : { y: directions[i] as any }}
@@ -47,22 +96,31 @@ const CinematicPosterWall = ({ posters }: { posters: any[] }) => {
                 duration: durations[i],
               }}
             >
-              {duplicatedCol.map((poster, idx) => (
-                <div key={idx} className="w-full relative rounded-xl md:rounded-2xl overflow-hidden aspect-[2/3] shadow-2xl">
-                  {poster.poster_path ? (
-                    <img
-                      src={poster.poster_path.startsWith('http') ? poster.poster_path : `${IMAGE_BASE_URL_W500}${poster.poster_path}`}
-                      alt={poster.title || 'Poster'}
-                      className="w-full h-full object-cover"
-                      loading="eager"
-                      decoding="async"
-                    />
-                  ) : (
-                    <div className="w-full h-full bg-white/5" />
-                  )}
-                  <div className="absolute inset-0 bg-black/30" />
-                </div>
-              ))}
+              {duplicatedCol.map((poster, idx) => {
+                const isInitiallyVisible = isLandingPosterInitiallyVisible(
+                  i,
+                  idx,
+                  col.length,
+                  LANDING_EAGER_POSTERS_PER_COLUMN,
+                  Boolean(prefersReducedMotion)
+                );
+                return (
+                  <div key={idx} className="w-full relative rounded-xl md:rounded-2xl overflow-hidden aspect-[2/3] shadow-2xl">
+                    {poster.poster_path ? (
+                      <img
+                        src={poster.poster_path.startsWith('http') ? poster.poster_path : `${IMAGE_BASE_URL_W500}${poster.poster_path}`}
+                        alt={poster.title || 'Poster'}
+                        className="w-full h-full object-cover"
+                        loading={isInitiallyVisible ? 'eager' : 'lazy'}
+                        decoding="async"
+                      />
+                    ) : (
+                      <div className="w-full h-full bg-white/5" />
+                    )}
+                    <div className="absolute inset-0 bg-black/30" />
+                  </div>
+                );
+              })}
             </motion.div>
           </div>
         );
@@ -113,13 +171,6 @@ export default function Landing() {
         if (mounted) {
           setWallPosters(uniquePosters);
         }
-
-        const posterUrls = uniquePosters.slice(0, 16).map((p) =>
-          p.poster_path.startsWith('http') ? p.poster_path : `${IMAGE_BASE_URL_W500}${p.poster_path}`
-        );
-        await preloadImageUrls(posterUrls, 550);
-
-        preloadHomeData().catch(() => {});
       } catch (err) {
         console.error('Error loading landing data:', err);
       }

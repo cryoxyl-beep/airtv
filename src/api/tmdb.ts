@@ -1,4 +1,4 @@
-import { resolveAnimeMapping } from './fribb';
+import { resolveAnimeMappingWithStatus } from './fribb';
 import {
   TmdbHttpError,
   canonicalizeAppendToResponse,
@@ -10,6 +10,12 @@ import {
   tmdbProxyFetch,
 } from './tmdbProxy';
 import { indexedDbCache } from '../lib/cache/indexedDbCache';
+import {
+  PriorityTaskQueue,
+  RequestPriority,
+  getLogoQueueConcurrency,
+  isConstrainedConnection,
+} from '../utils/networkPriority';
 
 export const IMAGE_BASE_URL = 'https://image.tmdb.org/t/p/w1280';
 export const IMAGE_BASE_URL_ORIGINAL = 'https://image.tmdb.org/t/p/original';
@@ -19,13 +25,47 @@ export const IMAGE_BASE_URL_W300 = 'https://image.tmdb.org/t/p/w300';
 
 const LOGO_CACHE_VERSION = 'v2';
 const memoryLogoCache = new Map<string, string | null>();
-const inFlightLogos = new Map<string, Promise<string | null>>();
+interface InFlightLogoEntry {
+  promise: Promise<string | null>;
+  priority: RequestPriority;
+}
+const inFlightLogos = new Map<string, InFlightLogoEntry>();
 const backgroundRefreshLogos = new Map<string, Promise<void>>();
 const responseCache = new Map<string, any>();
 const inFlightRequests = new Map<string, Promise<any>>();
 const backgroundRefreshRequests = new Map<string, Promise<void>>();
 const seedItemStore = new Map<string, any>();
 const preloadedImageUrls = new Set<string>();
+interface InFlightAnimeEnrichmentCoordinator {
+  promise: Promise<any>;
+  promote: (priority: RequestPriority) => void;
+}
+const inFlightAnimeEnrichmentRegistry = new Map<string, InFlightAnimeEnrichmentCoordinator>();
+
+export const registerInFlightAnimeEnrichment = (
+  anilistId: number | string,
+  promise: Promise<any>,
+  promote: (priority: RequestPriority) => void
+): (() => void) => {
+  const key = String(anilistId);
+  const entry: InFlightAnimeEnrichmentCoordinator = { promise, promote };
+  inFlightAnimeEnrichmentRegistry.set(key, entry);
+  return () => {
+    if (inFlightAnimeEnrichmentRegistry.get(key) === entry) {
+      inFlightAnimeEnrichmentRegistry.delete(key);
+    }
+  };
+};
+
+export const isAnimeEnrichmentInFlight = (anilistId: number | string | null | undefined): boolean => {
+  if (anilistId === null || anilistId === undefined) return false;
+  return inFlightAnimeEnrichmentRegistry.has(String(anilistId));
+};
+
+export const markAnimeLogoUnavailable = (anilistId: number | string | null | undefined): void => {
+  if (anilistId === null || anilistId === undefined) return;
+  memoryLogoCache.set(`anime_logo_${anilistId}`, null);
+};
 
 interface CachedLogo {
   url: string | null;
@@ -244,48 +284,22 @@ export const extractBestLogoPath = (logos: any[]): string | null => {
   return sorted[0]?.file_path || null;
 };
 
-// Queue & Concurrency Limiter for logo resolution to prevent network thread saturation and TMDB 429 rate limits
-class ConcurrencyQueue {
-  private queue: (() => Promise<void>)[] = [];
-  private activeCount = 0;
-  private maxConcurrency: number;
+// Priority-aware Queue & Concurrency Limiter for logo resolution to prevent network saturation and TMDB 429 rate limits
+export const logoQueue = new PriorityTaskQueue({
+  maxConcurrency: getLogoQueueConcurrency,
+  pauseBackgroundWhenHidden: true,
+});
 
-  constructor(maxConcurrency = 3) {
-    this.maxConcurrency = maxConcurrency;
-  }
-
-  enqueue<T>(task: () => Promise<T>): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      this.queue.push(async () => {
-        try {
-          const result = await task();
-          resolve(result);
-        } catch (err) {
-          reject(err);
-        }
-      });
-      this.processNext();
-    });
-  }
-
-  private processNext() {
-    if (this.activeCount >= this.maxConcurrency || this.queue.length === 0) {
-      return;
-    }
-    const nextTask = this.queue.shift();
-    if (!nextTask) return;
-
-    this.activeCount++;
-    nextTask().finally(() => {
-      this.activeCount--;
-      this.processNext();
-    });
-  }
+export interface PrimeLogoCacheOptions {
+  preloadImage?: boolean;
 }
 
-export const logoQueue = new ConcurrencyQueue(2);
-
-export const primeLogoCache = (type: string, id: number | string, logoFilePathOrUrl: string | null) => {
+export const primeLogoCache = (
+  type: string,
+  id: number | string,
+  logoFilePathOrUrl: string | null,
+  options: PrimeLogoCacheOptions = {}
+) => {
   if (!id || !type) return;
   const cacheKey = `hd_logo_${type}_${id}`;
   const finalUrl = logoFilePathOrUrl
@@ -294,7 +308,9 @@ export const primeLogoCache = (type: string, id: number | string, logoFilePathOr
 
   if (finalUrl) {
     memoryLogoCache.set(cacheKey, finalUrl);
-    preloadImageUrl(finalUrl);
+    if (options.preloadImage) {
+      preloadImageUrl(finalUrl);
+    }
 
     const cacheData: CachedLogo = {
       url: finalUrl,
@@ -404,8 +420,41 @@ export const getCachedLogo = (item: any): string | null => {
   return null;
 };
 
-export const resolveLogo = async (item: any): Promise<string | null> => {
+const readLocalStorageLogo = (cacheKey: string): { hit: boolean; url: string | null } => {
+  if (typeof window === 'undefined' || !window.localStorage) {
+    return { hit: false, url: null };
+  }
+  try {
+    const cachedData = localStorage.getItem(cacheKey);
+    if (cachedData) {
+      const parsed: CachedLogo = JSON.parse(cachedData);
+      if (parsed && (parsed.version === LOGO_CACHE_VERSION || parsed.version === 'v1')) {
+        if (typeof parsed.url === 'string' && parsed.url.length > 0) {
+          const normalized = normalizeLogoUrl(parsed.url);
+          memoryLogoCache.set(cacheKey, normalized);
+          return { hit: true, url: normalized };
+        }
+        memoryLogoCache.set(cacheKey, null);
+        return { hit: true, url: null };
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { hit: false, url: null };
+};
+
+export interface ResolveLogoOptions {
+  priority?: RequestPriority;
+}
+
+export const resolveLogo = async (
+  item: any,
+  options: ResolveLogoOptions = {}
+): Promise<string | null> => {
   if (!item) return null;
+
+  const priority = options.priority ?? RequestPriority.VISIBLE_CARD;
 
   const curated = getCuratedLogo(item);
   if (curated) return curated;
@@ -421,75 +470,20 @@ export const resolveLogo = async (item: any): Promise<string | null> => {
     const filePath = extractBestLogoPath(item.images.logos);
     if (filePath) {
       const info = getLogoCacheKey(item);
-      if (info) primeLogoCache(info.type, info.id, filePath);
+      if (info) primeLogoCache(info.type, info.id, filePath, { preloadImage: false });
       return `${IMAGE_BASE_URL_W500}${filePath}`;
     }
   }
 
-  let info = getLogoCacheKey(item);
-  if (!info && item.source === 'anilist') {
-    try {
-      const mapping = await resolveAnimeMapping(item.id);
-      if (mapping) {
-        if (mapping.tmdbTvId) {
-          item.tmdb_id = mapping.tmdbTvId;
-          item.tmdb_type = 'tv';
-        } else if (mapping.tmdbMovieId) {
-          item.tmdb_id = mapping.tmdbMovieId;
-          item.tmdb_type = 'movie';
-        }
-        item.fribb_mapping = mapping;
-        info = getLogoCacheKey(item);
-      }
-    } catch (e) {
-      // ignore
-    }
-
-    if (!info) {
-      const rawTitle = item.title || item.name || '';
-      const cleanQuery = sanitizeTmdbTitleFallbackQuery(rawTitle);
-      if (cleanQuery) {
-        try {
-          const searchRes = await tmdbProxyFetch('search/multi', {
-            include_adult: false,
-            language: 'en-US',
-            query: cleanQuery,
-          });
-          if (searchRes.ok) {
-            const sData = await searchRes.json();
-            const first = sData.results?.find((r: any) => (r.media_type === 'tv' || r.media_type === 'movie'));
-            if (first) {
-              item.tmdb_id = first.id;
-              item.tmdb_type = first.media_type;
-              info = getLogoCacheKey(item);
-            }
-          }
-        } catch (e) {
-          // ignore
-        }
-      }
-    }
-  }
-
-  if (!info) return null;
-  const { cacheKey, type, id } = info;
-
-  if (memoryLogoCache.has(cacheKey)) {
-    const inMemory = memoryLogoCache.get(cacheKey);
-    if (typeof inMemory === 'string' && inMemory.length > 0) {
-      preloadImageUrl(inMemory);
-      return inMemory;
-    }
-    return null;
-  }
-
-  if (inFlightLogos.has(cacheKey)) {
-    return inFlightLogos.get(cacheKey)!;
-  }
-
-  const fetchFromNetworkAndPersistLogo = async (): Promise<string | null> => {
+  const fetchFromNetworkAndPersistLogo = async (
+    cacheKey: string,
+    type: string,
+    id: number | string,
+    getEffectivePriority: () => RequestPriority = () => priority
+  ): Promise<string | null> => {
     let finalUrl: string | null = null;
     let source = 'none';
+    let hadTransientError = false;
 
     // 1. Fetch TMDB images without language filter so all logos (en, null, ja) are retrieved
     const validMediaType = type === 'movie' || type === 'tv';
@@ -503,9 +497,11 @@ export const resolveLogo = async (item: any): Promise<string | null> => {
             finalUrl = `${IMAGE_BASE_URL_W500}${tmdbLogo}`;
             source = 'TMDB';
           }
+        } else if (res.status !== 404) {
+          hadTransientError = true;
         }
-      } catch (error) {
-        // ignore
+      } catch {
+        hadTransientError = true;
       }
 
       // 2. If no logo found and it was a TV show, check Movie endpoint (and vice-versa)
@@ -520,16 +516,20 @@ export const resolveLogo = async (item: any): Promise<string | null> => {
               finalUrl = `${IMAGE_BASE_URL_W500}${altLogo}`;
               source = 'TMDB';
             }
+          } else if (altRes.status !== 404) {
+            hadTransientError = true;
           }
-        } catch (e) {
-          // ignore
+        } catch {
+          hadTransientError = true;
         }
       }
     }
 
     if (finalUrl) {
       memoryLogoCache.set(cacheKey, finalUrl);
-      preloadImageUrl(finalUrl);
+      if (getEffectivePriority() === RequestPriority.HERO) {
+        preloadImageUrl(finalUrl);
+      }
 
       const cacheData: CachedLogo = {
         url: finalUrl,
@@ -541,7 +541,7 @@ export const resolveLogo = async (item: any): Promise<string | null> => {
       if (typeof window !== 'undefined' && window.localStorage) {
         try {
           localStorage.setItem(cacheKey, JSON.stringify(cacheData));
-        } catch (e) {
+        } catch {
           // ignore
         }
       }
@@ -549,14 +549,20 @@ export const resolveLogo = async (item: any): Promise<string | null> => {
       void indexedDbCache.set('tmdb', cacheKey, cacheData, {
         validate: isValidCachedLogoRecord,
       });
-    } else {
+    } else if (!hadTransientError) {
+      // Only negatively cache confirmed no-logo responses; transient 5xx/network errors stay retryable
       memoryLogoCache.set(cacheKey, null);
     }
 
     return finalUrl;
   };
 
-  const fetchTask = async () => {
+  const checkL2CacheBeforeQueue = async (
+    cacheKey: string,
+    type: string,
+    id: number | string,
+    getEffectivePriority: () => RequestPriority = () => priority
+  ): Promise<{ hit: boolean; url: string | null }> => {
     try {
       const l2Hit = await indexedDbCache.get<CachedLogo>('tmdb', cacheKey, {
         validate: isValidCachedLogoRecord,
@@ -565,7 +571,9 @@ export const resolveLogo = async (item: any): Promise<string | null> => {
         const normalized = normalizeLogoUrl(l2Hit.value.url);
         if (normalized) {
           memoryLogoCache.set(cacheKey, normalized);
-          preloadImageUrl(normalized);
+          if (getEffectivePriority() === RequestPriority.HERO) {
+            preloadImageUrl(normalized);
+          }
           if (typeof window !== 'undefined' && window.localStorage) {
             try {
               localStorage.setItem(cacheKey, JSON.stringify({ ...l2Hit.value, url: normalized }));
@@ -573,8 +581,19 @@ export const resolveLogo = async (item: any): Promise<string | null> => {
               // ignore
             }
           }
-          if (l2Hit.status === 'stale' && !backgroundRefreshLogos.has(cacheKey)) {
-            const refreshPromise = fetchFromNetworkAndPersistLogo()
+          if (
+            l2Hit.status === 'stale' &&
+            !backgroundRefreshLogos.has(cacheKey) &&
+            !isConstrainedConnection()
+          ) {
+            const refreshPromise = logoQueue
+              .enqueue(
+                () => fetchFromNetworkAndPersistLogo(cacheKey, type, id, () => RequestPriority.BACKGROUND),
+                {
+                  priority: RequestPriority.BACKGROUND,
+                  key: `refresh_${cacheKey}`,
+                }
+              )
               .then(() => undefined)
               .catch(() => undefined)
               .finally(() => {
@@ -582,42 +601,284 @@ export const resolveLogo = async (item: any): Promise<string | null> => {
               });
             backgroundRefreshLogos.set(cacheKey, refreshPromise);
           }
-          return normalized;
+          return { hit: true, url: normalized };
         }
       }
     } catch {
-      // Fall through to network fetch if IndexedDB fails
+      // Fall through to network queue if IndexedDB fails
     }
-
-    return fetchFromNetworkAndPersistLogo();
+    return { hit: false, url: null };
   };
 
-  const queuedPromise = logoQueue.enqueue(fetchTask);
-  inFlightLogos.set(cacheKey, queuedPromise);
-  try {
-    return await queuedPromise;
-  } finally {
-    inFlightLogos.delete(cacheKey);
-  }
-};
+  const info = getLogoCacheKey(item);
+  if (info) {
+    const { cacheKey, type, id } = info;
 
-export const preloadLogosForItems = async (items: any[]): Promise<void> => {
-  if (!Array.isArray(items)) return;
-  // Filter out items that already have a cached logo to avoid redundant operations
-  const uncached = items.filter(item => item && !getCachedLogo(item)).slice(0, 12);
-  for (const item of uncached) {
-    try {
-      const logoUrl = await resolveLogo(item);
-      if (logoUrl) {
-        if (!item.logo_path) {
-          item.logo_path = logoUrl;
+    // L1 memory cache hit (synchronous, zero queue wait)
+    if (memoryLogoCache.has(cacheKey)) {
+      const inMemory = memoryLogoCache.get(cacheKey);
+      if (typeof inMemory === 'string' && inMemory.length > 0) {
+        if (priority === RequestPriority.HERO) {
+          preloadImageUrl(inMemory);
         }
-        preloadImageUrl(logoUrl);
+        return inMemory;
       }
-    } catch (e) {
-      // ignore
+      return null;
+    }
+
+    // LocalStorage hit (synchronous, zero queue wait)
+    const localHit = readLocalStorageLogo(cacheKey);
+    if (localHit.hit) {
+      if (localHit.url && priority === RequestPriority.HERO) {
+        preloadImageUrl(localHit.url);
+      }
+      return localHit.url;
+    }
+
+    // In-flight deduplication with priority preservation across async L2 reads & queue promotion
+    const existingEntry = inFlightLogos.get(cacheKey);
+    if (existingEntry) {
+      if (priority < existingEntry.priority) {
+        existingEntry.priority = priority;
+      }
+      logoQueue.promote(cacheKey, existingEntry.priority);
+      return existingEntry.promise;
+    }
+
+    const tracked: InFlightLogoEntry = {
+      priority,
+      promise: Promise.resolve(null),
+    };
+
+    const resolvePromise = (async (): Promise<string | null> => {
+      // L2 IndexedDB check BEFORE entering network queue
+      const l2 = await checkL2CacheBeforeQueue(cacheKey, type, id, () => tracked.priority);
+      if (l2.hit) {
+        return l2.url;
+      }
+
+      // Read the latest promoted priority right before entering logoQueue
+      return logoQueue.enqueue(
+        () => fetchFromNetworkAndPersistLogo(cacheKey, type, id, () => tracked.priority),
+        { priority: tracked.priority, key: cacheKey }
+      );
+    })();
+
+    tracked.promise = resolvePromise;
+    inFlightLogos.set(cacheKey, tracked);
+    try {
+      return await resolvePromise;
+    } finally {
+      if (inFlightLogos.get(cacheKey) === tracked) {
+        inFlightLogos.delete(cacheKey);
+      }
     }
   }
+
+  // AniList item without resolved TMDB ID yet: deduplicate with active anime enrichment & by stable anime ID
+  if (item.source === 'anilist' && item.id) {
+    const animeDedupeKey = `anime_logo_${item.id}`;
+
+    // Confirmed negative cache hit for an unmapped anime (zero repeat search/multi calls)
+    if (memoryLogoCache.has(animeDedupeKey)) {
+      return memoryLogoCache.get(animeDedupeKey) ?? null;
+    }
+
+    // Reuse already-enriched seed record if available (zero redundant search/multi)
+    const seededAnime = getSeedItem('anime', item.id);
+    if (seededAnime?.tmdb_enriched) {
+      if (typeof seededAnime.logo_path === 'string' && seededAnime.logo_path.length > 0) {
+        return seededAnime.logo_path.startsWith('http')
+          ? normalizeLogoUrl(seededAnime.logo_path)
+          : `${IMAGE_BASE_URL_W500}${seededAnime.logo_path}`;
+      }
+      if (
+        seededAnime.tmdb_id ||
+        seededAnime.fribb_mapping?.tmdbTvId ||
+        seededAnime.fribb_mapping?.tmdbMovieId
+      ) {
+        return resolveLogo(seededAnime, { priority });
+      }
+      memoryLogoCache.set(animeDedupeKey, null);
+      return null;
+    }
+
+    // If anime artwork enrichment is already running for this ID, await & promote it instead of racing a second search/multi
+    const activeEnrichment = inFlightAnimeEnrichmentRegistry.get(String(item.id));
+    if (activeEnrichment) {
+      activeEnrichment.promote(priority);
+      const enriched = await activeEnrichment.promise;
+      if (!enriched) return null;
+      if (typeof enriched.logo_path === 'string' && enriched.logo_path.length > 0) {
+        return enriched.logo_path.startsWith('http')
+          ? normalizeLogoUrl(enriched.logo_path)
+          : `${IMAGE_BASE_URL_W500}${enriched.logo_path}`;
+      }
+      if (
+        enriched.tmdb_id ||
+        enriched.fribb_mapping?.tmdbTvId ||
+        enriched.fribb_mapping?.tmdbMovieId
+      ) {
+        return resolveLogo(enriched, { priority });
+      }
+      return null;
+    }
+
+    const existingAnimeEntry = inFlightLogos.get(animeDedupeKey);
+    if (existingAnimeEntry) {
+      if (priority < existingAnimeEntry.priority) {
+        existingAnimeEntry.priority = priority;
+      }
+      logoQueue.promote(animeDedupeKey, existingAnimeEntry.priority);
+      return existingAnimeEntry.promise;
+    }
+
+    const trackedAnime: InFlightLogoEntry = {
+      priority,
+      promise: Promise.resolve(null),
+    };
+
+    const animeResolvePromise = (async (): Promise<string | null> => {
+      let resolvedInfo: { cacheKey: string; type: string; id: number | string } | null = null;
+      let mappingTransientError = false;
+      try {
+        const resolution = await resolveAnimeMappingWithStatus(item.id);
+        if (resolution.status === 'UNAVAILABLE') {
+          mappingTransientError = true;
+        } else if (resolution.status === 'FOUND' && resolution.mapping) {
+          const mapping = resolution.mapping;
+          if (mapping.tmdbTvId) {
+            item.tmdb_id = mapping.tmdbTvId;
+            item.tmdb_type = 'tv';
+          } else if (mapping.tmdbMovieId) {
+            item.tmdb_id = mapping.tmdbMovieId;
+            item.tmdb_type = 'movie';
+          }
+          item.fribb_mapping = mapping;
+          resolvedInfo = getLogoCacheKey(item);
+        }
+      } catch {
+        mappingTransientError = true;
+      }
+
+      if (resolvedInfo) {
+        const { cacheKey, type, id } = resolvedInfo;
+        if (memoryLogoCache.has(cacheKey)) {
+          return memoryLogoCache.get(cacheKey) ?? null;
+        }
+        const localHit = readLocalStorageLogo(cacheKey);
+        if (localHit.hit) return localHit.url;
+        const l2 = await checkL2CacheBeforeQueue(cacheKey, type, id, () => trackedAnime.priority);
+        if (l2.hit) return l2.url;
+      }
+
+      // Read latest promoted priority right before entering logoQueue
+      return logoQueue.enqueue(
+        async () => {
+          let targetInfo = resolvedInfo || getLogoCacheKey(item);
+          let searchTransientError = false;
+
+          if (!targetInfo) {
+            const rawTitle = item.title || item.name || '';
+            const cleanQuery = sanitizeTmdbTitleFallbackQuery(rawTitle);
+            if (cleanQuery) {
+              try {
+                const searchRes = await tmdbProxyFetch('search/multi', {
+                  include_adult: false,
+                  language: 'en-US',
+                  query: cleanQuery,
+                });
+                if (searchRes.ok) {
+                  const sData = await searchRes.json();
+                  const first = sData.results?.find(
+                    (r: any) => r.media_type === 'tv' || r.media_type === 'movie'
+                  );
+                  if (first) {
+                    item.tmdb_id = first.id;
+                    item.tmdb_type = first.media_type;
+                    targetInfo = getLogoCacheKey(item);
+                  }
+                } else if (searchRes.status !== 404) {
+                  searchTransientError = true;
+                }
+              } catch {
+                searchTransientError = true;
+              }
+            }
+          }
+
+          if (!targetInfo) {
+            // Negatively cache ONLY when Fribb loaded validly (NOT_FOUND) and fallback search confirmed no match;
+            // unresolved Fribb outages or transient search errors remain retryable.
+            if (!mappingTransientError && !searchTransientError) {
+              memoryLogoCache.set(animeDedupeKey, null);
+            }
+            return null;
+          }
+
+          const { cacheKey, type, id } = targetInfo;
+
+          if (memoryLogoCache.has(cacheKey)) {
+            return memoryLogoCache.get(cacheKey) ?? null;
+          }
+          const localHit = readLocalStorageLogo(cacheKey);
+          if (localHit.hit) return localHit.url;
+          const l2 = await checkL2CacheBeforeQueue(cacheKey, type, id, () => trackedAnime.priority);
+          if (l2.hit) return l2.url;
+
+          return fetchFromNetworkAndPersistLogo(cacheKey, type, id, () => trackedAnime.priority);
+        },
+        { priority: trackedAnime.priority, key: animeDedupeKey }
+      );
+    })();
+
+    trackedAnime.promise = animeResolvePromise;
+    inFlightLogos.set(animeDedupeKey, trackedAnime);
+    try {
+      return await animeResolvePromise;
+    } finally {
+      if (inFlightLogos.get(animeDedupeKey) === trackedAnime) {
+        inFlightLogos.delete(animeDedupeKey);
+      }
+    }
+  }
+
+  return null;
+};
+
+export interface PreloadLogosOptions {
+  priority?: RequestPriority;
+  limit?: number;
+}
+
+export const preloadLogosForItems = async (
+  items: any[],
+  options: PreloadLogosOptions = {}
+): Promise<void> => {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const priority = options.priority ?? RequestPriority.BACKGROUND;
+  const limit = options.limit ?? 6;
+
+  // On constrained connections, skip optional background logo preloading
+  if (priority === RequestPriority.BACKGROUND && isConstrainedConnection()) {
+    return;
+  }
+
+  const uncached = items.filter((item) => item && !getCachedLogo(item)).slice(0, limit);
+  if (uncached.length === 0) return;
+
+  await Promise.allSettled(
+    uncached.map(async (item) => {
+      try {
+        const logoUrl = await resolveLogo(item, { priority });
+        if (logoUrl && !item.logo_path) {
+          item.logo_path = logoUrl;
+        }
+      } catch {
+        // ignore individual preload failures
+      }
+    })
+  );
 };
 
 export const isAnime = (item: any): boolean => {
@@ -1276,7 +1537,7 @@ export interface ActorCreditItem {
   credit_order?: number;
 }
 
-const personApiQueue = new ConcurrencyQueue(3);
+const personApiQueue = new PriorityTaskQueue(3);
 const PERSON_STORAGE_PREFIX = 'miyoro_discover_v1_';
 
 const readSessionCache = <T>(key: string): T | null => {
@@ -1541,6 +1802,7 @@ export function resetTmdbClientCache(): void {
   backgroundRefreshRequests.clear();
   seedItemStore.clear();
   preloadedImageUrls.clear();
+  inFlightAnimeEnrichmentRegistry.clear();
   trailerCache.clear();
   cachedProviders = [];
 }

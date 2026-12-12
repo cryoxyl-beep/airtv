@@ -25,6 +25,8 @@ export const HOVER_DELAY_MS = 380;
 export const CLOSE_DELAY_MS = 95;
 export const EXPAND_DURATION_MS = 380;
 export const COLLAPSE_DURATION_MS = 340;
+export const SCROLL_HOVER_SETTLE_MS = 100;
+export const HOVER_ANCHOR_ATTR = 'data-hover-preview-anchor';
 
 const TMDB_GENRE_MAP: Record<number, string> = {
   28: 'Action',
@@ -63,6 +65,23 @@ export interface ActiveHoverTarget {
   onNavigate?: () => void;
 }
 
+export interface RegisteredHoverCard {
+  id: string;
+  item: any;
+  anchorEl: HTMLElement;
+  onNavigate?: () => void;
+  disabled?: boolean;
+}
+
+export interface PointerSnapshot {
+  x: number;
+  y: number;
+  hasPosition: boolean;
+  isInsideViewport: boolean;
+  buttons: number;
+  pointerType: string;
+}
+
 type Listener = (target: ActiveHoverTarget | null, immediate?: boolean) => void;
 type ActiveCardSubscriptionListener = (
   activeAnchorEl: HTMLElement | null,
@@ -71,14 +90,32 @@ type ActiveCardSubscriptionListener = (
 
 let currentTarget: ActiveHoverTarget | null = null;
 let pendingTarget: ActiveHoverTarget | null = null;
+let pendingSource: 'pointer' | 'focus' = 'pointer';
 let transformingAnchorEl: HTMLElement | null = null;
 let transformingId: string | null = null;
+let hoveredAnchorEl: HTMLElement | null = null;
+let hoveredId: string | null = null;
 let hoverTimer: ReturnType<typeof setTimeout> | null = null;
 let closeTimer: ReturnType<typeof setTimeout> | null = null;
+let scrollSettleTimer: ReturnType<typeof setTimeout> | null = null;
+let scrollSettleRaf: number | null = null;
 let isPointerOverCard = false;
 let isPointerOverOverlay = false;
+let scrolledWhileButtonDown = false;
+
+const pointerState: PointerSnapshot = {
+  x: 0,
+  y: 0,
+  hasPosition: false,
+  isInsideViewport: false,
+  buttons: 0,
+  pointerType: 'mouse',
+};
+
 const listeners = new Set<Listener>();
 const activeCardListeners = new Set<ActiveCardSubscriptionListener>();
+const hoveredCardListeners = new Set<ActiveCardSubscriptionListener>();
+const registeredCards = new WeakMap<HTMLElement, RegisteredHoverCard>();
 
 // In-memory metadata cache for instant overlay rendering once prefetched
 const detailsCache = new Map<string, any>();
@@ -104,6 +141,66 @@ export function getTransformingCardState(): {
   return { anchorEl: transformingAnchorEl, id: transformingId };
 }
 
+export function setHoveredCardState(
+  anchorEl: HTMLElement | null,
+  id: string | null
+) {
+  if (hoveredAnchorEl === anchorEl && hoveredId === id) return;
+  hoveredAnchorEl = anchorEl;
+  hoveredId = id;
+  hoveredCardListeners.forEach((fn) => fn(hoveredAnchorEl, hoveredId));
+}
+
+export function getHoveredCardState(): {
+  anchorEl: HTMLElement | null;
+  id: string | null;
+} {
+  return { anchorEl: hoveredAnchorEl, id: hoveredId };
+}
+
+export function registerHoverPreviewCard(card: RegisteredHoverCard) {
+  registeredCards.set(card.anchorEl, card);
+  if (typeof card.anchorEl.setAttribute === 'function') {
+    card.anchorEl.setAttribute(HOVER_ANCHOR_ATTR, 'true');
+  }
+}
+
+export function unregisterHoverPreviewCard(anchorEl: HTMLElement) {
+  registeredCards.delete(anchorEl);
+  if (typeof anchorEl.removeAttribute === 'function') {
+    anchorEl.removeAttribute(HOVER_ANCHOR_ATTR);
+  }
+}
+
+export function updateHoverPointerState(partial: Partial<PointerSnapshot>) {
+  Object.assign(pointerState, partial);
+}
+
+export function getHoverPointerState(): PointerSnapshot {
+  return { ...pointerState };
+}
+
+export function resetHoverPointerState() {
+  pointerState.x = 0;
+  pointerState.y = 0;
+  pointerState.hasPosition = false;
+  pointerState.isInsideViewport = false;
+  pointerState.buttons = 0;
+  pointerState.pointerType = 'mouse';
+  scrolledWhileButtonDown = false;
+}
+
+function clearScrollSettleTimers() {
+  if (scrollSettleTimer) {
+    clearTimeout(scrollSettleTimer);
+    scrollSettleTimer = null;
+  }
+  if (scrollSettleRaf !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(scrollSettleRaf);
+    scrollSettleRaf = null;
+  }
+}
+
 function clearTimers() {
   if (hoverTimer) {
     clearTimeout(hoverTimer);
@@ -115,11 +212,39 @@ function clearTimers() {
   }
 }
 
+function supportsHoverDevice(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return true;
+  }
+  return window.matchMedia('(hover: hover)').matches;
+}
+
+function isPointInsideElementRect(
+  el: HTMLElement,
+  x: number,
+  y: number,
+  tolerance = 2
+): boolean {
+  if (typeof el.getBoundingClientRect !== 'function') return true;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  return (
+    x >= rect.left - tolerance &&
+    x <= rect.right + tolerance &&
+    y >= rect.top - tolerance &&
+    y <= rect.bottom + tolerance
+  );
+}
+
 export function dismissTitleHoverPreview(immediate = false) {
   clearTimers();
+  if (immediate) {
+    clearScrollSettleTimers();
+  }
   pendingTarget = null;
   isPointerOverCard = false;
   isPointerOverOverlay = false;
+  setHoveredCardState(null, null);
   if (immediate) {
     setTransformingCardState(null, null);
   }
@@ -136,6 +261,179 @@ function scheduleCloseIfOutside() {
       dismissTitleHoverPreview(false);
     }
   }, CLOSE_DELAY_MS);
+}
+
+export function findRegisteredCardAtPoint(
+  x: number,
+  y: number,
+  elementFromPointFn?: (px: number, py: number) => Element | null
+): RegisteredHoverCard | null {
+  const hitTest =
+    elementFromPointFn ||
+    (typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
+      ? (px: number, py: number) => document.elementFromPoint(px, py)
+      : null);
+  if (!hitTest) return null;
+
+  const hitEl = hitTest(x, y);
+  if (!hitEl || typeof hitEl.closest !== 'function') return null;
+
+  const anchorEl = hitEl.closest(`[${HOVER_ANCHOR_ATTR}="true"]`) as HTMLElement | null;
+  if (!anchorEl || anchorEl.isConnected === false) return null;
+
+  const card = registeredCards.get(anchorEl);
+  if (!card || card.disabled || !card.item || !card.item.id) return null;
+
+  return card;
+}
+
+function activateHoverCard(
+  card: RegisteredHoverCard,
+  source: 'pointer' | 'focus' = 'pointer'
+) {
+  const { id: itemKey, item, anchorEl, onNavigate } = card;
+  isPointerOverCard = true;
+  setHoveredCardState(anchorEl, itemKey);
+
+  if (closeTimer) {
+    clearTimeout(closeTimer);
+    closeTimer = null;
+  }
+
+  // If this exact card already owns the open transformation, keep it open
+  if (
+    currentTarget &&
+    currentTarget.id === itemKey &&
+    currentTarget.anchorEl === anchorEl
+  ) {
+    return;
+  }
+
+  // If this exact card is already pending with an active hover-intent timer, preserve its countdown
+  if (
+    pendingTarget &&
+    pendingTarget.id === itemKey &&
+    pendingTarget.anchorEl === anchorEl &&
+    hoverTimer !== null
+  ) {
+    pendingSource = source;
+    return;
+  }
+
+  // If another card's transformation was open, collapse it gracefully when moving to a new card
+  if (
+    currentTarget &&
+    (currentTarget.id !== itemKey || currentTarget.anchorEl !== anchorEl)
+  ) {
+    currentTarget = null;
+    notifyListeners(false);
+  }
+
+  if (hoverTimer) {
+    clearTimeout(hoverTimer);
+    hoverTimer = null;
+  }
+
+  const target: ActiveHoverTarget = {
+    id: itemKey,
+    item,
+    anchorEl,
+    onNavigate,
+  };
+  pendingTarget = target;
+  pendingSource = source;
+
+  // Start background metadata & logo prefetch immediately so it is ready when the card expands
+  prefetchItemMetadata(item);
+
+  hoverTimer = setTimeout(() => {
+    hoverTimer = null;
+    if (
+      !isPointerOverCard ||
+      pendingTarget?.id !== itemKey ||
+      pendingTarget?.anchorEl !== anchorEl
+    ) {
+      return;
+    }
+    if (anchorEl.isConnected === false) return;
+    // Guard against stale pointer-triggered activation if cursor moved off before delay elapsed
+    if (
+      pendingSource === 'pointer' &&
+      pointerState.hasPosition &&
+      !isPointInsideElementRect(anchorEl, pointerState.x, pointerState.y)
+    ) {
+      pendingTarget = null;
+      isPointerOverCard = false;
+      setHoveredCardState(null, null);
+      return;
+    }
+    pendingTarget = null;
+    currentTarget = target;
+    setTransformingCardState(anchorEl, itemKey);
+    notifyListeners(false);
+  }, HOVER_DELAY_MS);
+}
+
+export function evaluateHoverUnderPointer(
+  elementFromPointFn?: (px: number, py: number) => Element | null
+): RegisteredHoverCard | null {
+  if (!supportsHoverDevice()) return null;
+  if (
+    !pointerState.hasPosition ||
+    !pointerState.isInsideViewport ||
+    pointerState.pointerType === 'touch' ||
+    pointerState.buttons !== 0
+  ) {
+    return null;
+  }
+
+  if (typeof window !== 'undefined') {
+    if (
+      pointerState.x < 0 ||
+      pointerState.y < 0 ||
+      pointerState.x >= window.innerWidth ||
+      pointerState.y >= window.innerHeight
+    ) {
+      return null;
+    }
+  }
+
+  const hitCard = findRegisteredCardAtPoint(
+    pointerState.x,
+    pointerState.y,
+    elementFromPointFn
+  );
+
+  if (!hitCard) {
+    if (pendingTarget) {
+      if (hoverTimer) {
+        clearTimeout(hoverTimer);
+        hoverTimer = null;
+      }
+      pendingTarget = null;
+    }
+    isPointerOverCard = false;
+    setHoveredCardState(null, null);
+    return null;
+  }
+
+  activateHoverCard(hitCard, 'pointer');
+  return hitCard;
+}
+
+function schedulePostScrollHoverEvaluation() {
+  clearScrollSettleTimers();
+  scrollSettleTimer = setTimeout(() => {
+    scrollSettleTimer = null;
+    if (typeof requestAnimationFrame === 'function') {
+      scrollSettleRaf = requestAnimationFrame(() => {
+        scrollSettleRaf = null;
+        evaluateHoverUnderPointer();
+      });
+    } else {
+      evaluateHoverUnderPointer();
+    }
+  }, SCROLL_HOVER_SETTLE_MS);
 }
 
 export function getItemKey(item: any): string {
@@ -205,6 +503,15 @@ export function useTitleHoverPreview(
     );
   });
 
+  const [isHovered, setIsHovered] = useState<boolean>(() => {
+    const anchorEl = anchorRef.current;
+    return Boolean(
+      anchorEl &&
+        hoveredAnchorEl === anchorEl &&
+        hoveredId === itemKey
+    );
+  });
+
   useEffect(() => {
     const handleActiveChange: ActiveCardSubscriptionListener = (
       activeAnchor,
@@ -217,82 +524,84 @@ export function useTitleHoverPreview(
       setIsTransforming((prev) => (prev !== matches ? matches : prev));
     };
 
+    const handleHoveredChange: ActiveCardSubscriptionListener = (
+      activeHoveredAnchor,
+      activeHoveredId
+    ) => {
+      const anchorEl = anchorRef.current;
+      const matches = Boolean(
+        anchorEl && activeHoveredAnchor === anchorEl && activeHoveredId === itemKey
+      );
+      setIsHovered((prev) => (prev !== matches ? matches : prev));
+    };
+
     activeCardListeners.add(handleActiveChange);
+    hoveredCardListeners.add(handleHoveredChange);
     handleActiveChange(transformingAnchorEl, transformingId);
+    handleHoveredChange(hoveredAnchorEl, hoveredId);
     return () => {
       activeCardListeners.delete(handleActiveChange);
+      hoveredCardListeners.delete(handleHoveredChange);
     };
   }, [itemKey, anchorRef]);
 
+  // Register anchor element in the shared hover registry so stationary-cursor scroll hit-testing
+  // can reliably detect and activate this card without per-card scroll listeners.
+  useEffect(() => {
+    const anchorEl = anchorRef.current;
+    if (!anchorEl) return;
+
+    if (options?.disabled || !item || !item.id) {
+      unregisterHoverPreviewCard(anchorEl);
+      return;
+    }
+
+    registerHoverPreviewCard({
+      id: itemKey,
+      item,
+      anchorEl,
+      onNavigate: () => onNavigateRef.current?.(),
+      disabled: options?.disabled,
+    });
+
+    return () => {
+      unregisterHoverPreviewCard(anchorEl);
+    };
+  }, [anchorRef, item, itemKey, options?.disabled]);
+
   const activateForElement = useCallback(
-    (anchorEl: HTMLElement) => {
-      isPointerOverCard = true;
-      if (closeTimer) {
-        clearTimeout(closeTimer);
-        closeTimer = null;
-      }
-
-      // If this exact card already owns the open transformation, keep it open
-      if (
-        currentTarget &&
-        currentTarget.id === itemKey &&
-        currentTarget.anchorEl === anchorEl
-      ) {
-        return;
-      }
-
-      // If another card's transformation was open, collapse it gracefully when moving to a new card
-      if (
-        currentTarget &&
-        (currentTarget.id !== itemKey || currentTarget.anchorEl !== anchorEl)
-      ) {
-        currentTarget = null;
-        notifyListeners(false);
-      }
-
-      if (hoverTimer) {
-        clearTimeout(hoverTimer);
-        hoverTimer = null;
-      }
-
-      const target: ActiveHoverTarget = {
-        id: itemKey,
-        item,
-        anchorEl,
-        onNavigate: onNavigateRef.current,
-      };
-      pendingTarget = target;
-
-      // Start background metadata & logo prefetch immediately so it is ready when the card expands
-      prefetchItemMetadata(item);
-
-      hoverTimer = setTimeout(() => {
-        if (
-          !isPointerOverCard ||
-          pendingTarget?.id !== itemKey ||
-          pendingTarget?.anchorEl !== anchorEl
-        ) {
-          return;
-        }
-        if (!anchorEl.isConnected) return;
-        currentTarget = target;
-        setTransformingCardState(anchorEl, itemKey);
-        notifyListeners(false);
-      }, HOVER_DELAY_MS);
+    (anchorEl: HTMLElement, source: 'pointer' | 'focus' = 'pointer') => {
+      activateHoverCard(
+        {
+          id: itemKey,
+          item,
+          anchorEl,
+          onNavigate: onNavigateRef.current,
+          disabled: options?.disabled,
+        },
+        source
+      );
     },
-    [item, itemKey]
+    [item, itemKey, options?.disabled]
   );
 
   const handleMouseEnter = useCallback(
     (e: React.MouseEvent) => {
       if (options?.disabled || !item || !item.id) return;
       // Ignore synthesized touch events on mobile/touch-only devices
-      if (
-        typeof window !== 'undefined' &&
-        window.matchMedia &&
-        !window.matchMedia('(hover: hover)').matches
-      ) {
+      if (!supportsHoverDevice()) {
         return;
+      }
+      // Keep pointer snapshot fresh even if mouseenter fires before pointermove
+      if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+        updateHoverPointerState({
+          x: e.clientX,
+          y: e.clientY,
+          hasPosition: true,
+          isInsideViewport: true,
+          buttons: e.buttons ?? 0,
+          pointerType: 'mouse',
+        });
       }
       // Do not arm while user is dragging/pressing mouse buttons
       if (e.buttons !== 0) return;
@@ -300,27 +609,39 @@ export function useTitleHoverPreview(
       const anchorEl = anchorRef.current || (e.currentTarget as HTMLElement);
       if (!anchorEl) return;
 
-      activateForElement(anchorEl);
+      clearScrollSettleTimers();
+      activateForElement(anchorEl, 'pointer');
     },
     [item, anchorRef, options?.disabled, activateForElement]
   );
 
   const handleMouseLeave = useCallback(() => {
-    isPointerOverCard = false;
-    if (pendingTarget?.id === itemKey) {
+    const anchorEl = anchorRef.current;
+    if (!anchorEl || hoveredAnchorEl === anchorEl) {
+      setHoveredCardState(null, null);
+    }
+    if (
+      !anchorEl ||
+      pendingTarget?.anchorEl === anchorEl ||
+      currentTarget?.anchorEl === anchorEl
+    ) {
+      isPointerOverCard = false;
+    }
+    if (pendingTarget?.id === itemKey && (!anchorEl || pendingTarget.anchorEl === anchorEl)) {
       if (hoverTimer) {
         clearTimeout(hoverTimer);
         hoverTimer = null;
       }
       pendingTarget = null;
     }
-    if (currentTarget?.id === itemKey) {
+    if (currentTarget?.id === itemKey && (!anchorEl || currentTarget.anchorEl === anchorEl)) {
       scheduleCloseIfOutside();
     }
-  }, [itemKey]);
+  }, [itemKey, anchorRef]);
 
   const handleMouseDown = useCallback(() => {
     // Clicking or dragging the card cancels any pending timer
+    clearScrollSettleTimers();
     if (hoverTimer) {
       clearTimeout(hoverTimer);
       hoverTimer = null;
@@ -331,11 +652,7 @@ export function useTitleHoverPreview(
   const handleFocus = useCallback(
     (e: React.FocusEvent) => {
       if (options?.disabled || !item || !item.id) return;
-      if (
-        typeof window !== 'undefined' &&
-        window.matchMedia &&
-        !window.matchMedia('(hover: hover)').matches
-      ) {
+      if (!supportsHoverDevice()) {
         return;
       }
       const targetEl = e.currentTarget as HTMLElement;
@@ -344,7 +661,7 @@ export function useTitleHoverPreview(
       }
       const anchorEl = anchorRef.current || targetEl;
       if (!anchorEl) return;
-      activateForElement(anchorEl);
+      activateForElement(anchorEl, 'focus');
     },
     [item, anchorRef, options?.disabled, activateForElement]
   );
@@ -355,21 +672,26 @@ export function useTitleHoverPreview(
 
   useEffect(() => {
     return () => {
-      if (pendingTarget?.id === itemKey) {
+      const anchorEl = anchorRef.current;
+      if (pendingTarget?.id === itemKey && (!anchorEl || pendingTarget.anchorEl === anchorEl)) {
         if (hoverTimer) {
           clearTimeout(hoverTimer);
           hoverTimer = null;
         }
         pendingTarget = null;
       }
-      if (currentTarget?.id === itemKey) {
+      if (hoveredAnchorEl && hoveredAnchorEl === anchorEl) {
+        setHoveredCardState(null, null);
+      }
+      if (currentTarget?.id === itemKey && (!anchorEl || currentTarget.anchorEl === anchorEl)) {
         dismissTitleHoverPreview(true);
       }
     };
-  }, [itemKey]);
+  }, [itemKey, anchorRef]);
 
   return {
     isTransforming,
+    isHovered,
     onMouseEnter: handleMouseEnter,
     onMouseLeave: handleMouseLeave,
     onMouseDown: handleMouseDown,
@@ -544,26 +866,34 @@ export function computeOverlayGeometryFromRect(
   // Determine whether the hovered card is landscape (16:9 row card) or portrait (2:3 poster card)
   const isLandscapeCard = rect.width > rect.height * 1.15;
 
-  // Netflix-style expansion width:
-  // - Landscape cards expand cleanly (~1.38x, clamped 330px..400px) so the card visibly grows outward from its slot
+  // Netflix-style proportional expansion width:
+  // - Landscape cards expand proportionally (~1.28x) so larger 4-card desktop tiles still grow visibly outward
   // - Portrait cards transform into a balanced 330px..380px expanded preview card
-  const desiredWidth = isLandscapeCard
-    ? Math.min(Math.max(Math.round(rect.width * 1.38), 330), 400)
-    : Math.min(Math.max(Math.round(rect.width * 1.68), 330), 380);
-
-  // Stay clear of desktop left navigation Sidebar (88px wide on md+) and right viewport edge
   const desktopSidebarClearance = vw >= 768 ? 98 : 12;
   const minLeft = bounds?.minLeft ?? desktopSidebarClearance;
   const maxRight = bounds?.maxRight ?? vw - 16;
 
-  const width = Math.min(desiredWidth, Math.max(260, maxRight - minLeft));
-  const imageHeight = Math.round((width * 9) / 16);
-  const infoHeight = 156;
-  const totalHeight = imageHeight + infoHeight;
-
   const minTop = bounds?.minTop ?? 16;
   const maxBottom =
     bounds?.maxBottom ?? (vw >= 768 ? vh - 16 : vh - 76);
+
+  const infoHeight = 156;
+  const maxWidthForViewportHeight = Math.floor(((maxBottom - minTop - infoHeight) * 16) / 9);
+  const maxAllowedWidth = Math.max(
+    260,
+    Math.min(
+      maxRight - minLeft,
+      maxWidthForViewportHeight > 260 ? maxWidthForViewportHeight : maxRight - minLeft
+    )
+  );
+
+  const desiredWidth = isLandscapeCard
+    ? Math.max(Math.round(rect.width * 1.28), 330)
+    : Math.min(Math.max(Math.round(rect.width * 1.68), 330), 380);
+
+  const width = Math.min(desiredWidth, maxAllowedWidth);
+  const imageHeight = Math.round((width * 9) / 16);
+  const totalHeight = imageHeight + infoHeight;
 
   const cardCenterX = rect.left + rect.width / 2;
   const cardCenterY = rect.top + rect.height / 2;
@@ -783,24 +1113,106 @@ export const TitleHoverPreviewPortal: React.FC = () => {
     dismissTitleHoverPreview(true);
   }, [location.pathname, location.search]);
 
-  // Dismiss on scroll, wheel, resize, or Escape key
+  // Track pointer position & re-evaluate hover target after scroll/wheel settles
   useEffect(() => {
-    const handleScrollOrWheel = () => {
-      if (currentTarget || pendingTarget || transformingAnchorEl) {
-        dismissTitleHoverPreview(false);
+    const handlePointerMove = (e: PointerEvent) => {
+      const isTouch = e.pointerType === 'touch';
+      updateHoverPointerState({
+        x: e.clientX,
+        y: e.clientY,
+        hasPosition: !isTouch,
+        isInsideViewport: true,
+        buttons: e.buttons,
+        pointerType: e.pointerType || 'mouse',
+      });
+
+      // If a scroll-activated pending card is waiting on its hover-intent delay and the pointer
+      // moves off that card onto empty space, cancel cleanly even if mouseleave didn't fire.
+      if (
+        !isTouch &&
+        pendingTarget &&
+        !currentTarget &&
+        pendingSource === 'pointer' &&
+        !isPointInsideElementRect(pendingTarget.anchorEl, e.clientX, e.clientY)
+      ) {
+        if (hoverTimer) {
+          clearTimeout(hoverTimer);
+          hoverTimer = null;
+        }
+        pendingTarget = null;
+        isPointerOverCard = false;
+        setHoveredCardState(null, null);
       }
     };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      updateHoverPointerState({
+        x: e.clientX,
+        y: e.clientY,
+        hasPosition: e.pointerType !== 'touch',
+        isInsideViewport: true,
+        buttons: e.buttons,
+        pointerType: e.pointerType || 'mouse',
+      });
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      updateHoverPointerState({
+        x: e.clientX,
+        y: e.clientY,
+        hasPosition: e.pointerType !== 'touch',
+        isInsideViewport: true,
+        buttons: e.buttons,
+        pointerType: e.pointerType || 'mouse',
+      });
+      if (scrolledWhileButtonDown && e.buttons === 0) {
+        scrolledWhileButtonDown = false;
+        schedulePostScrollHoverEvaluation();
+      }
+    };
+
+    const handlePointerLeave = () => {
+      updateHoverPointerState({ isInsideViewport: false });
+      clearScrollSettleTimers();
+    };
+
+    const handleScrollOrWheel = () => {
+      if (pointerState.buttons !== 0) {
+        scrolledWhileButtonDown = true;
+      }
+      if (currentTarget || pendingTarget || hoveredAnchorEl) {
+        dismissTitleHoverPreview(false);
+      }
+      if (
+        pointerState.hasPosition &&
+        pointerState.isInsideViewport &&
+        pointerState.pointerType !== 'touch'
+      ) {
+        schedulePostScrollHoverEvaluation();
+      }
+    };
+
     const handleResize = () => {
+      clearScrollSettleTimers();
       if (currentTarget || pendingTarget || transformingAnchorEl) {
         dismissTitleHoverPreview(true);
       }
     };
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        clearScrollSettleTimers();
         dismissTitleHoverPreview(false);
       }
     };
 
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    window.addEventListener('pointerdown', handlePointerDown, { passive: true });
+    window.addEventListener('pointerup', handlePointerUp, { passive: true });
+    document.documentElement.addEventListener('pointerleave', handlePointerLeave, {
+      passive: true,
+    });
+    window.addEventListener('blur', handlePointerLeave, { passive: true });
     window.addEventListener('scroll', handleScrollOrWheel, {
       capture: true,
       passive: true,
@@ -809,6 +1221,12 @@ export const TitleHoverPreviewPortal: React.FC = () => {
     window.addEventListener('resize', handleResize, { passive: true });
     window.addEventListener('keydown', handleKeyDown);
     return () => {
+      clearScrollSettleTimers();
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('pointerup', handlePointerUp);
+      document.documentElement.removeEventListener('pointerleave', handlePointerLeave);
+      window.removeEventListener('blur', handlePointerLeave);
       window.removeEventListener('scroll', handleScrollOrWheel, {
         capture: true,
       });

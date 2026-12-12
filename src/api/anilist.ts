@@ -1,7 +1,21 @@
-import { resolveAnimeMapping, preloadFribbMapping } from './fribb';
-import { extractBestLogoPath, primeLogoCache, IMAGE_BASE_URL_W500, setSeedItem, getSeedItem } from './tmdb';
+import { resolveAnimeMappingWithStatus, preloadFribbMapping } from './fribb';
+import {
+  extractBestLogoPath,
+  primeLogoCache,
+  IMAGE_BASE_URL_W500,
+  setSeedItem,
+  getSeedItem,
+  registerInFlightAnimeEnrichment,
+  markAnimeLogoUnavailable,
+} from './tmdb';
 import { isValidTmdbId, sanitizeTmdbTitleFallbackQuery, tmdbProxyFetch } from './tmdbProxy';
 import { indexedDbCache } from '../lib/cache/indexedDbCache';
+import {
+  PriorityTaskQueue,
+  RequestPriority,
+  getAnimeEnrichmentConcurrency,
+  isConstrainedConnection,
+} from '../utils/networkPriority';
 import {
   consolidateAnimeSearchResultsSync,
   extractAnilistNativeCover,
@@ -186,16 +200,37 @@ export function isTransientAnilistError(error: unknown): boolean {
   return true;
 }
 
-preloadFribbMapping();
-
 interface TmdbAnimeMediaCache {
   poster_path: string | null;
   backdrop_path: string | null;
   logo_path: string | null;
 }
 
+type TmdbAnimeMediaFetchResult =
+  | { status: 'ok'; data: TmdbAnimeMediaCache }
+  | { status: 'not_found' }
+  | { status: 'transient_error' };
+
+interface InFlightTmdbMediaEntry {
+  promise: Promise<TmdbAnimeMediaFetchResult>;
+  priority: RequestPriority;
+}
+
+interface InFlightAnimeEnrichmentEntry {
+  promise: Promise<any>;
+  priority: RequestPriority;
+  activeQueueKeys: Set<string>;
+  activeTmdbMediaKey: string | null;
+}
+
+export const animeEnrichmentQueue = new PriorityTaskQueue({
+  maxConcurrency: getAnimeEnrichmentConcurrency,
+  pauseBackgroundWhenHidden: true,
+});
+
 const tmdbMediaMemoryCache = new Map<string, TmdbAnimeMediaCache>();
-const inFlightTmdbMedia = new Map<string, Promise<TmdbAnimeMediaCache | null>>();
+const inFlightTmdbMedia = new Map<string, InFlightTmdbMediaEntry>();
+const inFlightAnimeEnrichment = new Map<string, InFlightAnimeEnrichmentEntry>();
 const backgroundRefreshTmdbMedia = new Map<string, Promise<void>>();
 const anilistResponseCache = new Map<string, any>();
 const inFlightAniList = new Map<string, Promise<any>>();
@@ -205,6 +240,7 @@ const backgroundRefreshAniList = new Map<string, Promise<void>>();
 export function resetAnilistClientCache(): void {
   tmdbMediaMemoryCache.clear();
   inFlightTmdbMedia.clear();
+  inFlightAnimeEnrichment.clear();
   backgroundRefreshTmdbMedia.clear();
   anilistResponseCache.clear();
   inFlightAniList.clear();
@@ -238,7 +274,7 @@ function hydrateTmdbAnimeMediaL1AndLocal(
   result: TmdbAnimeMediaCache
 ): void {
   tmdbMediaMemoryCache.set(key, result);
-  primeLogoCache(tmdbType, tmdbId, result.logo_path);
+  primeLogoCache(tmdbType, tmdbId, result.logo_path, { preloadImage: false });
 
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
@@ -253,9 +289,9 @@ async function fetchAndPersistTmdbAnimeMedia(
   key: string,
   tmdbId: number | string,
   tmdbType: string
-): Promise<TmdbAnimeMediaCache | null> {
+): Promise<TmdbAnimeMediaFetchResult> {
   if ((tmdbType !== 'movie' && tmdbType !== 'tv') || !isValidTmdbId(tmdbId)) {
-    return null;
+    return { status: 'not_found' };
   }
 
   try {
@@ -275,21 +311,36 @@ async function fetchAndPersistTmdbAnimeMedia(
       void indexedDbCache.set('tmdb', key, result, {
         validate: isValidTmdbAnimeMediaCache,
       });
-      return result;
+      return { status: 'ok', data: result };
     }
+    if (res.status === 404) {
+      return { status: 'not_found' };
+    }
+    return { status: 'transient_error' };
   } catch {
-    // ignore
+    return { status: 'transient_error' };
   }
-  return null;
 }
 
-const fetchTmdbImages = async (tmdbId: number | string, tmdbType: string): Promise<TmdbAnimeMediaCache | null> => {
+const promoteInFlightTmdbMedia = (key: string, priority: RequestPriority): void => {
+  const existing = inFlightTmdbMedia.get(key);
+  if (existing && priority < existing.priority) {
+    existing.priority = priority;
+  }
+  animeEnrichmentQueue.promote(key, priority);
+};
+
+const fetchTmdbImages = async (
+  tmdbId: number | string,
+  tmdbType: string,
+  priority: RequestPriority = RequestPriority.VISIBLE_CARD
+): Promise<TmdbAnimeMediaFetchResult> => {
   const key = `tmdb_anime_v2_${tmdbType}_${tmdbId}`;
 
   if (tmdbMediaMemoryCache.has(key)) {
     const cached = tmdbMediaMemoryCache.get(key)!;
-    primeLogoCache(tmdbType, tmdbId, cached.logo_path);
-    return cached;
+    primeLogoCache(tmdbType, tmdbId, cached.logo_path, { preloadImage: false });
+    return { status: 'ok', data: cached };
   }
 
   if (typeof window !== 'undefined' && window.localStorage) {
@@ -299,8 +350,8 @@ const fetchTmdbImages = async (tmdbId: number | string, tmdbType: string): Promi
         const parsed: unknown = JSON.parse(raw);
         if (isValidTmdbAnimeMediaCache(parsed)) {
           tmdbMediaMemoryCache.set(key, parsed);
-          primeLogoCache(tmdbType, tmdbId, parsed.logo_path);
-          return parsed;
+          primeLogoCache(tmdbType, tmdbId, parsed.logo_path, { preloadImage: false });
+          return { status: 'ok', data: parsed };
         }
       }
     } catch {
@@ -308,13 +359,20 @@ const fetchTmdbImages = async (tmdbId: number | string, tmdbType: string): Promi
     }
   }
 
-  if (inFlightTmdbMedia.has(key)) {
-    return inFlightTmdbMedia.get(key)!;
+  const existing = inFlightTmdbMedia.get(key);
+  if (existing) {
+    promoteInFlightTmdbMedia(key, priority);
+    return existing.promise;
   }
 
-  const promise = (async () => {
+  const tracked: InFlightTmdbMediaEntry = {
+    priority,
+    promise: Promise.resolve({ status: 'not_found' }),
+  };
+
+  const promise = (async (): Promise<TmdbAnimeMediaFetchResult> => {
     if ((tmdbType !== 'movie' && tmdbType !== 'tv') || !isValidTmdbId(tmdbId)) {
-      return null;
+      return { status: 'not_found' };
     }
 
     try {
@@ -323,28 +381,44 @@ const fetchTmdbImages = async (tmdbId: number | string, tmdbType: string): Promi
       });
       if (l2Hit) {
         hydrateTmdbAnimeMediaL1AndLocal(key, tmdbType, tmdbId, l2Hit.value);
-        if (l2Hit.status === 'stale' && !backgroundRefreshTmdbMedia.has(key)) {
-          const refreshPromise = fetchAndPersistTmdbAnimeMedia(key, tmdbId, tmdbType)
+        if (
+          l2Hit.status === 'stale' &&
+          !backgroundRefreshTmdbMedia.has(key) &&
+          !isConstrainedConnection()
+        ) {
+          const refreshPromise = animeEnrichmentQueue
+            .enqueue(() => fetchAndPersistTmdbAnimeMedia(key, tmdbId, tmdbType), {
+              priority: RequestPriority.BACKGROUND,
+              key: `refresh_${key}`,
+            })
             .then(() => undefined)
+            .catch(() => undefined)
             .finally(() => {
               backgroundRefreshTmdbMedia.delete(key);
             });
           backgroundRefreshTmdbMedia.set(key, refreshPromise);
         }
-        return l2Hit.value;
+        return { status: 'ok', data: l2Hit.value };
       }
     } catch {
-      // Fall through to network fetch if IndexedDB fails
+      // Fall through to queued network fetch if IndexedDB fails
     }
 
-    return fetchAndPersistTmdbAnimeMedia(key, tmdbId, tmdbType);
+    // Read the latest promoted priority right before entering the queue
+    return animeEnrichmentQueue.enqueue(
+      () => fetchAndPersistTmdbAnimeMedia(key, tmdbId, tmdbType),
+      { priority: tracked.priority, key }
+    );
   })();
 
-  inFlightTmdbMedia.set(key, promise);
+  tracked.promise = promise;
+  inFlightTmdbMedia.set(key, tracked);
   try {
     return await promise;
   } finally {
-    inFlightTmdbMedia.delete(key);
+    if (inFlightTmdbMedia.get(key) === tracked) {
+      inFlightTmdbMedia.delete(key);
+    }
   }
 };
 
@@ -482,11 +556,10 @@ export const fetchAniList = async (
   }
 };
 
-const normalizeAniListToTmdb = async (
+const buildBaseNormalizedAnime = (
   media: any,
-  skipTmdbImages: boolean = false,
   options: { preserveAnilistPoster?: boolean } = {}
-): Promise<any> => {
+): any => {
   if (!media) return null;
 
   const nativeCoverUrl = extractAnilistNativeCover(media);
@@ -499,114 +572,421 @@ const normalizeAniListToTmdb = async (
       }
     : null;
 
-  // Check if we already fully normalized this anime with TMDB images
-  if (!skipTmdbImages) {
-    const existing = getSeedItem('anime', media.id);
-    if (existing && existing.anilist_raw?.relations) {
-      if (options.preserveAnilistPoster) {
-        const strictAnilistPoster = nativeCoverUrl || extractAnilistNativeCover(existing);
-        return {
-          ...existing,
-          coverImage: normalizedCoverImage || existing.coverImage,
-          anilist_poster_path: strictAnilistPoster,
-          poster_path: strictAnilistPoster,
-        };
-      }
-      return existing;
-    }
-  }
-  
-  const mapping = await resolveAnimeMapping(media.id);
   const title = media.title?.english || media.title?.romaji || media.title?.native;
-  const isMovieFormat = media.format === 'MOVIE' || mapping.type === 'MOVIE';
-  let tmdbId = isMovieFormat && mapping.tmdbMovieId ? mapping.tmdbMovieId : (mapping.tmdbTvId || mapping.tmdbMovieId);
-  let tmdbType = (isMovieFormat && mapping.tmdbMovieId) ? 'movie' : (mapping.tmdbTvId ? 'tv' : 'movie');
-  const tmdbSeason = mapping.seasonMappingTVDB;
+  const isMovieFormat = media.format === 'MOVIE';
+  const defaultType = isMovieFormat ? 'movie' : 'tv';
 
-  if (!skipTmdbImages && !tmdbId && title) {
-    const clean = sanitizeTmdbTitleFallbackQuery(title);
-    if (clean) {
-      try {
-        const res = await tmdbProxyFetch('search/multi', {
-          include_adult: false,
-          language: 'en-US',
-          query: clean,
-        });
-        if (res.ok) {
-          const sData = await res.json();
-          const first = sData.results?.find((r: any) => (r.media_type === 'tv' || r.media_type === 'movie'));
-          if (first) {
-            tmdbId = first.id;
-            tmdbType = first.media_type;
-          }
-        }
-      } catch (e) {
-        // ignore
-      }
-    }
-  }
+  // If this anime was already enriched and cached in seedItemStore, reuse its artwork synchronously
+  const existing = getSeedItem('anime', media.id);
+  const hasCachedEnrichment = Boolean(existing && existing.tmdb_enriched);
 
-  let poster_path: string | null = nativeCoverUrl;
-  let backdrop_path = media.bannerImage || nativeCoverUrl;
-  let logo_path: string | null = null;
-  
-  if (!skipTmdbImages && tmdbId && tmdbType) {
-    const tmdbImages = await fetchTmdbImages(tmdbId, tmdbType);
-    if (tmdbImages) {
-      if (!options.preserveAnilistPoster && tmdbImages.poster_path) {
-        poster_path = tmdbImages.poster_path;
-      }
-      if (tmdbImages.backdrop_path) backdrop_path = tmdbImages.backdrop_path;
-      if (tmdbImages.logo_path) logo_path = tmdbImages.logo_path;
-    }
-  }
+  const posterPath = options.preserveAnilistPoster
+    ? nativeCoverUrl
+    : (hasCachedEnrichment && existing.poster_path ? existing.poster_path : nativeCoverUrl);
+  const backdropPath =
+    (hasCachedEnrichment && existing.backdrop_path) ||
+    media.bannerImage ||
+    nativeCoverUrl;
+  const logoPath = hasCachedEnrichment ? (existing.logo_path || null) : null;
 
-  const normalized = {
+  return {
     id: media.id,
-    tmdb_id: tmdbId,
-    tmdb_season: tmdbSeason,
-    tmdb_type: tmdbType,
-    fribb_mapping: mapping,
+    tmdb_id: hasCachedEnrichment ? existing.tmdb_id : undefined,
+    tmdb_season: hasCachedEnrichment ? existing.tmdb_season : undefined,
+    tmdb_type: hasCachedEnrichment ? existing.tmdb_type : defaultType,
+    fribb_mapping: hasCachedEnrichment ? existing.fribb_mapping : undefined,
+    tmdb_enriched: hasCachedEnrichment,
     source: 'anilist',
     media_type: 'anime',
     format: media.format || null,
-    anime_format: tmdbType,
-    title: title,
+    anime_format: hasCachedEnrichment ? existing.tmdb_type : defaultType,
+    title,
     original_title: media.title?.native,
     name: title,
     original_name: media.title?.native,
     overview: media.description?.replace(/<[^>]*>?/gm, ''),
     coverImage: normalizedCoverImage,
     anilist_poster_path: nativeCoverUrl,
-    poster_path: options.preserveAnilistPoster ? nativeCoverUrl : poster_path,
-    backdrop_path: backdrop_path,
-    logo_path: logo_path,
+    poster_path: posterPath,
+    backdrop_path: backdropPath,
+    logo_path: logoPath,
     vote_average: media.averageScore ? media.averageScore / 10 : 0,
-    first_air_date: media.startDate?.year ? `${media.startDate.year}-${String(media.startDate.month || 1).padStart(2, '0')}-${String(media.startDate.day || 1).padStart(2, '0')}` : undefined,
+    first_air_date: media.startDate?.year
+      ? `${media.startDate.year}-${String(media.startDate.month || 1).padStart(2, '0')}-${String(media.startDate.day || 1).padStart(2, '0')}`
+      : undefined,
     season: media.season || null,
     seasonYear: media.seasonYear || media.startDate?.year || null,
-    genre_ids: [], 
+    genre_ids: [],
     genres: media.genres?.map((g: string) => ({ id: g, name: g })) || [],
-    status: media.status === 'RELEASING' ? 'Returning Series' : (media.status === 'FINISHED' ? 'Ended' : media.status),
+    status:
+      media.status === 'RELEASING'
+        ? 'Returning Series'
+        : media.status === 'FINISHED'
+        ? 'Ended'
+        : media.status,
     number_of_episodes: media.episodes,
     trailer: media.trailer?.site === 'youtube' ? media.trailer.id : null,
-    anilist_raw: media
+    anilist_raw: media,
+  };
+};
+
+export interface EnrichAnimeArtworkOptions {
+  priority?: RequestPriority;
+  preserveAnilistPoster?: boolean;
+}
+
+/**
+ * Demand-driven, bounded, deduplicated TMDB artwork enrichment for a single AniList item.
+ * Always preserves AniList fallback artwork if TMDB is unavailable or fails.
+ */
+export const enrichAnimeArtwork = async (
+  item: any,
+  options: EnrichAnimeArtworkOptions = {}
+): Promise<any> => {
+  if (!item || item.source !== 'anilist' || !item.id) {
+    return item;
+  }
+
+  const priority = options.priority ?? RequestPriority.VISIBLE_CARD;
+  const preserveAnilistPoster = Boolean(options.preserveAnilistPoster);
+  const existingSeed = getSeedItem('anime', item.id);
+
+  if (item.tmdb_enriched) {
+    if (!preserveAnilistPoster && item.anilist_raw?.relations && !existingSeed?.anilist_raw?.relations) {
+      setSeedItem('anime', item.id, item);
+    }
+    if (preserveAnilistPoster && item.anilist_poster_path) {
+      return { ...item, poster_path: item.anilist_poster_path };
+    }
+    return item;
+  }
+
+  if (existingSeed && existingSeed.tmdb_enriched) {
+    const mergedRaw = item.anilist_raw?.relations
+      ? item.anilist_raw
+      : existingSeed.anilist_raw || item.anilist_raw;
+    const mergedFromSeed = {
+      ...item,
+      tmdb_id: existingSeed.tmdb_id,
+      tmdb_type: existingSeed.tmdb_type,
+      tmdb_season: existingSeed.tmdb_season,
+      anime_format: existingSeed.tmdb_type || item.anime_format,
+      fribb_mapping: existingSeed.fribb_mapping || item.fribb_mapping,
+      poster_path: preserveAnilistPoster
+        ? item.anilist_poster_path || item.poster_path
+        : existingSeed.poster_path || item.poster_path,
+      backdrop_path: existingSeed.backdrop_path || item.backdrop_path,
+      logo_path: existingSeed.logo_path || item.logo_path || null,
+      anilist_raw: mergedRaw,
+      tmdb_enriched: true,
+    };
+    if (!preserveAnilistPoster && item.anilist_raw?.relations && !existingSeed.anilist_raw?.relations) {
+      setSeedItem('anime', item.id, mergedFromSeed);
+    }
+    return mergedFromSeed;
+  }
+
+  const dedupeKey = `anime_enrich_${item.id}${preserveAnilistPoster ? '_keep_poster' : ''}`;
+  const existingInFlight = inFlightAnimeEnrichment.get(dedupeKey);
+  if (existingInFlight) {
+    if (priority < existingInFlight.priority) {
+      existingInFlight.priority = priority;
+      for (const activeKey of existingInFlight.activeQueueKeys) {
+        animeEnrichmentQueue.promote(activeKey, priority);
+      }
+      if (existingInFlight.activeTmdbMediaKey) {
+        promoteInFlightTmdbMedia(existingInFlight.activeTmdbMediaKey, priority);
+      }
+    }
+    return existingInFlight.promise;
+  }
+
+  const promoteTracked = (nextPriority: RequestPriority): void => {
+    if (nextPriority < tracked.priority) {
+      tracked.priority = nextPriority;
+      for (const activeKey of tracked.activeQueueKeys) {
+        animeEnrichmentQueue.promote(activeKey, nextPriority);
+      }
+      if (tracked.activeTmdbMediaKey) {
+        promoteInFlightTmdbMedia(tracked.activeTmdbMediaKey, nextPriority);
+      }
+    }
   };
 
-  if (!skipTmdbImages && !options.preserveAnilistPoster) {
-    setSeedItem('anime', media.id, normalized);
+  const tracked: InFlightAnimeEnrichmentEntry = {
+    promise: Promise.resolve(item),
+    priority,
+    activeQueueKeys: new Set<string>(),
+    activeTmdbMediaKey: null,
+  };
+
+  const enrichmentPromise = (async () => {
+    let hadTransientFailure = false;
+    let fribbUnavailable = false;
+    try {
+      let mapping = item.fribb_mapping;
+      if (!mapping) {
+        try {
+          const resolution = await resolveAnimeMappingWithStatus(item.id);
+          if (resolution.status === 'UNAVAILABLE') {
+            fribbUnavailable = true;
+          } else {
+            mapping = resolution.mapping ?? undefined;
+          }
+        } catch {
+          fribbUnavailable = true;
+        }
+      }
+
+      const title =
+        item.title ||
+        item.name ||
+        item.anilist_raw?.title?.english ||
+        item.anilist_raw?.title?.romaji;
+      const isMovieFormat = item.format === 'MOVIE' || mapping?.type === 'MOVIE';
+      let tmdbId =
+        item.tmdb_id ||
+        (isMovieFormat && mapping?.tmdbMovieId
+          ? mapping.tmdbMovieId
+          : mapping?.tmdbTvId || mapping?.tmdbMovieId);
+      let tmdbType =
+        item.tmdb_id && item.tmdb_type
+          ? item.tmdb_type
+          : isMovieFormat && mapping?.tmdbMovieId
+          ? 'movie'
+          : mapping?.tmdbTvId
+          ? 'tv'
+          : 'movie';
+      const tmdbSeason = item.tmdb_season ?? mapping?.seasonMappingTVDB;
+
+      if (!tmdbId && title) {
+        const clean = sanitizeTmdbTitleFallbackQuery(title);
+        if (clean) {
+          const searchKey = `${dedupeKey}_search`;
+          tracked.activeQueueKeys.add(searchKey);
+          try {
+            const searchOutcome = await animeEnrichmentQueue.enqueue(
+              async (): Promise<{ match: any | null; transientError: boolean }> => {
+                try {
+                  const res = await tmdbProxyFetch('search/multi', {
+                    include_adult: false,
+                    language: 'en-US',
+                    query: clean,
+                  });
+                  if (res.ok) {
+                    const sData = await res.json();
+                    const match =
+                      sData.results?.find(
+                        (r: any) => r.media_type === 'tv' || r.media_type === 'movie'
+                      ) || null;
+                    return { match, transientError: false };
+                  }
+                  if (res.status === 404) {
+                    return { match: null, transientError: false };
+                  }
+                  return { match: null, transientError: true };
+                } catch {
+                  return { match: null, transientError: true };
+                }
+              },
+              { priority: tracked.priority, key: searchKey }
+            );
+
+            if (searchOutcome.transientError) {
+              hadTransientFailure = true;
+            } else if (searchOutcome.match) {
+              tmdbId = searchOutcome.match.id;
+              tmdbType = searchOutcome.match.media_type;
+            }
+          } finally {
+            tracked.activeQueueKeys.delete(searchKey);
+          }
+        }
+      }
+
+      // If Fribb was unavailable and fallback search did not establish a definitive TMDB match,
+      // treat this as a transient unresolved outcome (do not mark tmdb_enriched=true or negatively cache).
+      if (!tmdbId && fribbUnavailable) {
+        hadTransientFailure = true;
+      }
+
+      let poster_path = item.poster_path;
+      let backdrop_path = item.backdrop_path;
+      let logo_path = item.logo_path || null;
+
+      if (tmdbId && tmdbType) {
+        const tmdbKey = `tmdb_anime_v2_${tmdbType}_${tmdbId}`;
+        tracked.activeTmdbMediaKey = tmdbKey;
+        tracked.activeQueueKeys.add(tmdbKey);
+        try {
+          const tmdbResult = await fetchTmdbImages(tmdbId, tmdbType, tracked.priority);
+          if (tmdbResult.status === 'ok') {
+            if (!preserveAnilistPoster && tmdbResult.data.poster_path) {
+              poster_path = tmdbResult.data.poster_path;
+            }
+            if (tmdbResult.data.backdrop_path) backdrop_path = tmdbResult.data.backdrop_path;
+            if (tmdbResult.data.logo_path) logo_path = tmdbResult.data.logo_path;
+          } else if (tmdbResult.status === 'transient_error') {
+            hadTransientFailure = true;
+          }
+        } finally {
+          tracked.activeQueueKeys.delete(tmdbKey);
+          tracked.activeTmdbMediaKey = null;
+        }
+      }
+
+      const latestSeed = getSeedItem('anime', item.id);
+      const mergedRaw = item.anilist_raw?.relations
+        ? item.anilist_raw
+        : latestSeed?.anilist_raw?.relations
+        ? latestSeed.anilist_raw
+        : item.anilist_raw;
+
+      if (hadTransientFailure) {
+        // Preserve AniList fallback artwork and keep tmdb_enriched=false so transient failures remain retryable
+        return {
+          ...item,
+          tmdb_id: tmdbId,
+          tmdb_season: tmdbSeason,
+          tmdb_type: tmdbType,
+          anime_format: tmdbType,
+          fribb_mapping: mapping,
+          poster_path: preserveAnilistPoster
+            ? item.anilist_poster_path || item.poster_path
+            : poster_path,
+          backdrop_path,
+          logo_path,
+          anilist_raw: mergedRaw,
+          tmdb_enriched: false,
+        };
+      }
+
+      // Confirmed no-match (valid Fribb dataset loaded + fallback search confirmed empty):
+      // negatively cache anime logo lookup so Hero/cards never repeat search/multi.
+      if (!tmdbId) {
+        markAnimeLogoUnavailable(item.id);
+      }
+
+      const enriched = {
+        ...item,
+        tmdb_id: tmdbId,
+        tmdb_season: tmdbSeason,
+        tmdb_type: tmdbType,
+        anime_format: tmdbType,
+        fribb_mapping: mapping,
+        poster_path: preserveAnilistPoster
+          ? item.anilist_poster_path || item.poster_path
+          : poster_path,
+        backdrop_path,
+        logo_path,
+        anilist_raw: mergedRaw,
+        tmdb_enriched: true,
+      };
+
+      if (!preserveAnilistPoster) {
+        setSeedItem('anime', item.id, enriched);
+      }
+
+      return enriched;
+    } catch {
+      return {
+        ...item,
+        tmdb_enriched: false,
+      };
+    }
+  })();
+
+  tracked.promise = enrichmentPromise;
+  inFlightAnimeEnrichment.set(dedupeKey, tracked);
+  const unregisterCoordinator = registerInFlightAnimeEnrichment(
+    item.id,
+    enrichmentPromise,
+    promoteTracked
+  );
+  try {
+    return await enrichmentPromise;
+  } finally {
+    unregisterCoordinator();
+    if (inFlightAnimeEnrichment.get(dedupeKey) === tracked) {
+      inFlightAnimeEnrichment.delete(dedupeKey);
+    }
   }
-  return normalized;
+};
+
+const normalizeAniListToTmdb = async (
+  media: any,
+  skipTmdbImages: boolean = false,
+  options: { preserveAnilistPoster?: boolean; priority?: RequestPriority } = {}
+): Promise<any> => {
+  if (!media) return null;
+
+  // Fast catalog path: return immediately using AniList artwork without blocking on Fribb or TMDB requests
+  if (skipTmdbImages) {
+    return buildBaseNormalizedAnime(media, options);
+  }
+
+  // Check if we already fully normalized this anime with TMDB images and relations
+  const existing = getSeedItem('anime', media.id);
+  if (existing && existing.anilist_raw?.relations) {
+    if (options.preserveAnilistPoster) {
+      const nativeCoverUrl = extractAnilistNativeCover(media);
+      const strictAnilistPoster = nativeCoverUrl || extractAnilistNativeCover(existing);
+      const normalizedCoverImage = media.coverImage
+        ? {
+            extraLarge: media.coverImage.extraLarge || null,
+            large: media.coverImage.large || null,
+            medium: media.coverImage.medium || null,
+            color: media.coverImage.color || null,
+          }
+        : null;
+      return {
+        ...existing,
+        coverImage: normalizedCoverImage || existing.coverImage,
+        anilist_poster_path: strictAnilistPoster,
+        poster_path: strictAnilistPoster,
+      };
+    }
+    return existing;
+  }
+
+  const base = buildBaseNormalizedAnime(media, options);
+  if (!base) return null;
+
+  const enriched = await enrichAnimeArtwork(base, {
+    priority: options.priority ?? RequestPriority.VISIBLE_CARD,
+    preserveAnilistPoster: options.preserveAnilistPoster,
+  });
+
+  // If media carried full relations (e.g. fetchAnimeDetails) and seed lacked relations, persist the hydrated detail record
+  if (
+    enriched &&
+    !options.preserveAnilistPoster &&
+    enriched.anilist_raw?.relations &&
+    !existing?.anilist_raw?.relations
+  ) {
+    setSeedItem('anime', media.id, enriched);
+  }
+
+  return enriched;
 };
 
 export const fetchTrendingAnime = async (perPage = 10, skipTmdbImages = false) => {
-  await preloadFribbMapping();
   const safePerPage = clampAnilistPerPage(perPage, 10);
   try {
-    const data = await fetchAniList('trending', { perPage: safePerPage });
+    const [data] = skipTmdbImages
+      ? [await fetchAniList('trending', { perPage: safePerPage })]
+      : await Promise.all([
+          fetchAniList('trending', { perPage: safePerPage }),
+          preloadFribbMapping(),
+        ]);
     const mediaItems = data?.data?.Page?.media || [];
     const results = await Promise.all(
-      mediaItems.map((item: any) => normalizeAniListToTmdb(item, skipTmdbImages))
+      mediaItems.map((item: any, idx: number) =>
+        normalizeAniListToTmdb(item, skipTmdbImages, {
+          // Never assign hidden-paused BACKGROUND priority to tasks awaited by Promise.all
+          priority: idx < 4 ? RequestPriority.VISIBLE_ROW : RequestPriority.APPROACHING,
+        })
+      )
     );
     return { results: results.filter(Boolean) };
   } catch (e) {
@@ -616,13 +996,21 @@ export const fetchTrendingAnime = async (perPage = 10, skipTmdbImages = false) =
 };
 
 export const fetchNewlyAddedAnime = async (perPage = 10, skipTmdbImages = false) => {
-  await preloadFribbMapping();
   const safePerPage = clampAnilistPerPage(perPage, 10);
   try {
-    const data = await fetchAniList('newlyAdded', { perPage: safePerPage });
+    const [data] = skipTmdbImages
+      ? [await fetchAniList('newlyAdded', { perPage: safePerPage })]
+      : await Promise.all([
+          fetchAniList('newlyAdded', { perPage: safePerPage }),
+          preloadFribbMapping(),
+        ]);
     const mediaItems = data?.data?.Page?.media || [];
     const results = await Promise.all(
-      mediaItems.map((item: any) => normalizeAniListToTmdb(item, skipTmdbImages))
+      mediaItems.map((item: any, idx: number) =>
+        normalizeAniListToTmdb(item, skipTmdbImages, {
+          priority: idx < 4 ? RequestPriority.VISIBLE_ROW : RequestPriority.APPROACHING,
+        })
+      )
     );
     return { results: results.filter(Boolean) };
   } catch (e) {
@@ -643,10 +1031,14 @@ export const fetchAnimeDetails = async (id: number) => {
     return cached;
   }
 
-  await preloadFribbMapping();
   try {
-    const data = await fetchAniList('details', { id: numericId });
-    return await normalizeAniListToTmdb(data?.data?.Media);
+    const [data] = await Promise.all([
+      fetchAniList('details', { id: numericId }),
+      preloadFribbMapping(),
+    ]);
+    return await normalizeAniListToTmdb(data?.data?.Media, false, {
+      priority: RequestPriority.HERO,
+    });
   } catch (e) {
     console.error(`fetchAnimeDetails failed for ${numericId}:`, e);
     return cached || null;
@@ -659,13 +1051,21 @@ export const fetchAnimeByGenre = async (genre: string, perPage = 20, skipTmdbIma
     return { results: [] };
   }
 
-  await preloadFribbMapping();
   const safePerPage = clampAnilistPerPage(perPage, 20);
   try {
-    const data = await fetchAniList('byGenre', { genre: safeGenre, perPage: safePerPage });
+    const [data] = skipTmdbImages
+      ? [await fetchAniList('byGenre', { genre: safeGenre, perPage: safePerPage })]
+      : await Promise.all([
+          fetchAniList('byGenre', { genre: safeGenre, perPage: safePerPage }),
+          preloadFribbMapping(),
+        ]);
     const mediaItems = data?.data?.Page?.media || [];
     const results = await Promise.all(
-      mediaItems.map((item: any) => normalizeAniListToTmdb(item, skipTmdbImages))
+      mediaItems.map((item: any, idx: number) =>
+        normalizeAniListToTmdb(item, skipTmdbImages, {
+          priority: idx < 4 ? RequestPriority.VISIBLE_CARD : RequestPriority.APPROACHING,
+        })
+      )
     );
     return { results: results.filter(Boolean) };
   } catch (e) {
@@ -680,13 +1080,21 @@ export const fetchAnimeByTag = async (tag: string, perPage = 20, skipTmdbImages 
     return { results: [] };
   }
 
-  await preloadFribbMapping();
   const safePerPage = clampAnilistPerPage(perPage, 20);
   try {
-    const data = await fetchAniList('byTag', { perPage: safePerPage, tag: safeTag });
+    const [data] = skipTmdbImages
+      ? [await fetchAniList('byTag', { perPage: safePerPage, tag: safeTag })]
+      : await Promise.all([
+          fetchAniList('byTag', { perPage: safePerPage, tag: safeTag }),
+          preloadFribbMapping(),
+        ]);
     const mediaItems = data?.data?.Page?.media || [];
     const results = await Promise.all(
-      mediaItems.map((item: any) => normalizeAniListToTmdb(item, skipTmdbImages))
+      mediaItems.map((item: any, idx: number) =>
+        normalizeAniListToTmdb(item, skipTmdbImages, {
+          priority: idx < 4 ? RequestPriority.VISIBLE_CARD : RequestPriority.APPROACHING,
+        })
+      )
     );
     return { results: results.filter(Boolean) };
   } catch (e) {
@@ -696,14 +1104,22 @@ export const fetchAnimeByTag = async (tag: string, perPage = 20, skipTmdbImages 
 };
 
 export const fetchTopRatedAnime = async (perPage = 20, skipTmdbImages = false, page = 1) => {
-  await preloadFribbMapping();
   const safePage = clampAnilistPage(page, 1);
   const safePerPage = clampAnilistPerPage(perPage, 20);
   try {
-    const data = await fetchAniList('topRated', { page: safePage, perPage: safePerPage });
+    const [data] = skipTmdbImages
+      ? [await fetchAniList('topRated', { page: safePage, perPage: safePerPage })]
+      : await Promise.all([
+          fetchAniList('topRated', { page: safePage, perPage: safePerPage }),
+          preloadFribbMapping(),
+        ]);
     const mediaItems = data?.data?.Page?.media || [];
     const results = await Promise.all(
-      mediaItems.map((item: any) => normalizeAniListToTmdb(item, skipTmdbImages))
+      mediaItems.map((item: any, idx: number) =>
+        normalizeAniListToTmdb(item, skipTmdbImages, {
+          priority: idx < 4 ? RequestPriority.VISIBLE_CARD : RequestPriority.APPROACHING,
+        })
+      )
     );
     return { results: results.filter(Boolean) };
   } catch (e) {
@@ -713,13 +1129,21 @@ export const fetchTopRatedAnime = async (perPage = 20, skipTmdbImages = false, p
 };
 
 export const fetchTop100Anime = async (perPage = 30, skipTmdbImages = false) => {
-  await preloadFribbMapping();
   const safePerPage = clampAnilistPerPage(perPage, 30);
   try {
-    const data = await fetchAniList('top100', { perPage: safePerPage });
+    const [data] = skipTmdbImages
+      ? [await fetchAniList('top100', { perPage: safePerPage })]
+      : await Promise.all([
+          fetchAniList('top100', { perPage: safePerPage }),
+          preloadFribbMapping(),
+        ]);
     const mediaItems = data?.data?.Page?.media || [];
     const results = await Promise.all(
-      mediaItems.map((item: any) => normalizeAniListToTmdb(item, skipTmdbImages))
+      mediaItems.map((item: any, idx: number) =>
+        normalizeAniListToTmdb(item, skipTmdbImages, {
+          priority: idx < 4 ? RequestPriority.VISIBLE_CARD : RequestPriority.APPROACHING,
+        })
+      )
     );
     return { results: results.filter(Boolean) };
   } catch (e) {
@@ -734,15 +1158,23 @@ export const searchAnime = async (search: string, perPage = 20, skipTmdbImages =
     return { results: [] };
   }
 
-  await preloadFribbMapping();
   const safePerPage = clampAnilistPerPage(perPage, 20);
   try {
-    const data = await fetchAniList('search', { perPage: safePerPage, search: safeSearch });
+    const [data] = skipTmdbImages
+      ? [await fetchAniList('search', { perPage: safePerPage, search: safeSearch })]
+      : await Promise.all([
+          fetchAniList('search', { perPage: safePerPage, search: safeSearch }),
+          preloadFribbMapping(),
+        ]);
     const mediaItems = data?.data?.Page?.media || [];
     const normalizedResults = (
       await Promise.all(
-        mediaItems.map((item: any) =>
-          normalizeAniListToTmdb(item, skipTmdbImages, { preserveAnilistPoster: true })
+        mediaItems.map((item: any, idx: number) =>
+          normalizeAniListToTmdb(item, skipTmdbImages, {
+            preserveAnilistPoster: true,
+            // Never assign hidden-paused BACKGROUND priority to awaited search results
+            priority: idx < 4 ? RequestPriority.VISIBLE_CARD : RequestPriority.APPROACHING,
+          })
         )
       )
     ).filter(Boolean);

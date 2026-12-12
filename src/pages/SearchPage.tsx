@@ -107,7 +107,7 @@ export default function SearchPage() {
       try {
         const [tmdbTrending, animeTrending] = await Promise.all([
           fetchTrending().catch(() => ({ results: [] })),
-          fetchTrendingAnime(24).catch(() => ({ results: [] })),
+          fetchTrendingAnime(24, true).catch(() => ({ results: [] })),
         ]);
 
         if (!mounted) return;
@@ -158,7 +158,7 @@ export default function SearchPage() {
           const data = await searchTV(query);
           if (!cancelled) setResults(data.results || []);
         } else if (filter === 'anime') {
-          const data = await searchAnime(query);
+          const data = await searchAnime(query, 20, true);
           if (cancelled) return;
           setResults(data.results || []);
           setLoading(false);
@@ -224,7 +224,7 @@ export default function SearchPage() {
         const data = await searchTV(query);
         setResults(data.results || []);
       } else if (filter === 'anime') {
-        const data = await searchAnime(query);
+        const data = await searchAnime(query, 20, true);
         setResults(data.results || []);
         if (
           Array.isArray(data.needsAsyncRootResolutionIds) &&

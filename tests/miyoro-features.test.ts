@@ -24,11 +24,28 @@ import {
   COLLAPSE_DURATION_MS,
   computeOverlayGeometryFromRect,
   dismissTitleHoverPreview,
+  evaluateHoverUnderPointer,
   EXPAND_DURATION_MS,
+  findRegisteredCardAtPoint,
+  getHoveredCardState,
   getTransformingCardState,
+  HOVER_ANCHOR_ATTR,
   HOVER_DELAY_MS,
+  registerHoverPreviewCard,
+  resetHoverPointerState,
+  SCROLL_HOVER_SETTLE_MS,
   setTransformingCardState,
+  unregisterHoverPreviewCard,
+  updateHoverPointerState,
 } from '../src/components/TitleHoverPreview.js';
+import {
+  computeAlignedRowScrollTarget,
+  computeLandscapeRowMetrics,
+  DESKTOP_SIDEBAR_WIDTH,
+  estimateAvailableRowWidth,
+  getLandscapeRowColumns,
+  ROW_HORIZONTAL_INSET,
+} from '../src/utils/rowLayout.js';
 
 const originalFetch = globalThis.fetch;
 
@@ -97,12 +114,14 @@ function makeAnimeNode(overrides: {
 beforeEach(() => {
   resetAnilistClientCache();
   dismissTitleHoverPreview(true);
+  resetHoverPointerState();
 });
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
   resetAnilistClientCache();
   dismissTitleHoverPreview(true);
+  resetHoverPointerState();
 });
 
 describe('Part A: Netflix-Style Same-Card Transformation Geometry & State', () => {
@@ -611,5 +630,229 @@ describe('Part C: AniList-Native Portrait Posters in Anime Search', () => {
       false,
       'Anime search card must never use TMDB poster'
     );
+  });
+});
+
+describe('Part D: 4-Card Desktop Row Layout & Aligned Paging', () => {
+  it('1. computes exact 4 complete cards on wide desktop (>=1280px) accounting for the 88px sidebar and 48px margins with zero 5th-card peek', () => {
+    for (const vw of [1280, 1440, 1600, 1920]) {
+      assert.equal(getLandscapeRowColumns(vw), 4);
+      const availableRowWidth = estimateAvailableRowWidth(vw);
+      assert.equal(availableRowWidth, vw - DESKTOP_SIDEBAR_WIDTH - ROW_HORIZONTAL_INSET * 2);
+
+      const metrics = computeLandscapeRowMetrics(availableRowWidth, vw);
+      assert.equal(metrics.columns, 4);
+
+      const totalGaps = (metrics.columns - 1) * metrics.gap;
+      const fourCardSpan = metrics.columns * metrics.cardWidth + totalGaps;
+      // Four cards + 3 gaps fill the visible row cleanly without overflowing
+      assert.ok(Math.abs(fourCardSpan - availableRowWidth) < 0.05);
+
+      // Card 5 starts strictly past the visible right edge (0px peeking)
+      const fifthCardLeft = metrics.columns * (metrics.cardWidth + metrics.gap);
+      assert.ok(fifthCardLeft >= availableRowWidth + metrics.gap - 0.05);
+      assert.equal(metrics.pageStride, Number(fifthCardLeft.toFixed(3)));
+    }
+  });
+
+  it('2. adapts cleanly across responsive breakpoints (3 cards 1024-1279px, 2 cards tablet 768-1023px, mobile <768px)', () => {
+    assert.equal(getLandscapeRowColumns(1279), 3);
+    assert.equal(getLandscapeRowColumns(1024), 3);
+    assert.equal(getLandscapeRowColumns(1023), 2);
+    assert.equal(getLandscapeRowColumns(768), 2);
+    assert.equal(getLandscapeRowColumns(640), 0);
+    assert.equal(getLandscapeRowColumns(390), 0);
+
+    const laptopAvail = estimateAvailableRowWidth(1120);
+    const laptopMetrics = computeLandscapeRowMetrics(laptopAvail, 1120);
+    assert.equal(laptopMetrics.columns, 3);
+    assert.ok(
+      Math.abs(laptopMetrics.cardWidth * 3 + laptopMetrics.gap * 2 - laptopAvail) < 0.05
+    );
+
+    const tabletAvail = estimateAvailableRowWidth(820);
+    const tabletMetrics = computeLandscapeRowMetrics(tabletAvail, 820);
+    assert.equal(tabletMetrics.columns, 2);
+    assert.ok(
+      Math.abs(tabletMetrics.cardWidth * 2 + tabletMetrics.gap - tabletAvail) < 0.05
+    );
+
+    const mobileMetrics = computeLandscapeRowMetrics(390, 390);
+    assert.equal(mobileMetrics.columns, 0);
+    assert.equal(mobileMetrics.cardWidth, 220);
+  });
+
+  it('3. pages horizontally by full 4-card sets and clamps cleanly at start and end boundaries', () => {
+    const vw = 1440;
+    const avail = estimateAvailableRowWidth(vw); // 1256px
+    const metrics = computeLandscapeRowMetrics(avail, vw);
+    // 10 cards total -> scrollWidth = 10 * cardWidth + 9 * gap
+    const scrollWidth = Math.round(10 * metrics.cardWidth + 9 * metrics.gap);
+    const maxScrollLeft = scrollWidth - avail;
+
+    // Page 0 -> Page 1 (cards 5..8)
+    const page1 = computeAlignedRowScrollTarget('right', 0, avail, scrollWidth, metrics);
+    assert.equal(page1, Math.round(metrics.pageStride));
+
+    // Page 1 -> End (clamped cleanly to cards 7..10)
+    const pageEnd = computeAlignedRowScrollTarget('right', page1, avail, scrollWidth, metrics);
+    assert.equal(pageEnd, maxScrollLeft);
+
+    // End -> Page 1
+    const backToPage1 = computeAlignedRowScrollTarget('left', pageEnd, avail, scrollWidth, metrics);
+    assert.equal(backToPage1, Math.round(metrics.pageStride));
+
+    // Page 1 -> Page 0
+    const backToStart = computeAlignedRowScrollTarget('left', backToPage1, avail, scrollWidth, metrics);
+    assert.equal(backToStart, 0);
+  });
+
+  it('4. scales expanded hover preview proportionally (~1.28x) for larger 4-card desktop tiles without clipping', () => {
+    for (const vw of [1280, 1440, 1920]) {
+      const avail = estimateAvailableRowWidth(vw);
+      const metrics = computeLandscapeRowMetrics(avail, vw);
+      const cardHeight = Math.round((metrics.cardWidth * 9) / 16);
+
+      // Middle card (Card 2)
+      const card2Left = DESKTOP_SIDEBAR_WIDTH + ROW_HORIZONTAL_INSET + metrics.cardWidth + metrics.gap;
+      const geom = computeOverlayGeometryFromRect(
+        { top: 320, left: card2Left, width: metrics.cardWidth, height: cardHeight },
+        { width: vw, height: 900 }
+      );
+      assert.ok(geom);
+      assert.ok(geom.width > metrics.cardWidth * 1.2);
+      assert.ok(geom.left >= 98);
+      assert.ok(geom.left + geom.width <= vw - 16);
+    }
+  });
+});
+
+describe('Part E: Stationary-Cursor Scroll-Hover Detection', () => {
+  function createMockCardAnchor(
+    rect: { left: number; top: number; width: number; height: number }
+  ) {
+    const attrs = new Map<string, string>();
+    const anchorEl = {
+      isConnected: true,
+      setAttribute: (name: string, val: string) => attrs.set(name, val),
+      removeAttribute: (name: string) => attrs.delete(name),
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      getBoundingClientRect: () => ({
+        left: rect.left,
+        top: rect.top,
+        right: rect.left + rect.width,
+        bottom: rect.top + rect.height,
+        width: rect.width,
+        height: rect.height,
+      }),
+      closest: (selector: string) =>
+        selector === `[${HOVER_ANCHOR_ATTR}="true"]` && attrs.get(HOVER_ANCHOR_ATTR) === 'true'
+          ? anchorEl
+          : null,
+    } as unknown as HTMLElement;
+
+    const childImgEl = {
+      closest: (selector: string) => anchorEl.closest(selector),
+    } as unknown as Element;
+
+    return { anchorEl, childImgEl };
+  }
+
+  it('1. detects and activates a new card that scrolls underneath a stationary cursor after settle', async () => {
+    assert.ok(SCROLL_HOVER_SETTLE_MS >= 50 && SCROLL_HOVER_SETTLE_MS <= 200);
+
+    // Prevent network requests from prefetchItemMetadata in unit test
+    globalThis.fetch = (async () => createJsonResponse({})) as typeof fetch;
+
+    const cardA = createMockCardAnchor({ left: 136, top: 300, width: 300, height: 169 });
+    const cardB = createMockCardAnchor({ left: 136, top: 300, width: 300, height: 169 });
+
+    registerHoverPreviewCard({
+      id: 'movie_101',
+      item: { id: 101, media_type: 'movie', title: 'Card A' },
+      anchorEl: cardA.anchorEl,
+    });
+    registerHoverPreviewCard({
+      id: 'movie_202',
+      item: { id: 202, media_type: 'movie', title: 'Card B' },
+      anchorEl: cardB.anchorEl,
+    });
+
+    try {
+      // Stationary cursor at (250, 380) originally over Card A
+      updateHoverPointerState({
+        x: 250,
+        y: 380,
+        hasPosition: true,
+        isInsideViewport: true,
+        buttons: 0,
+        pointerType: 'mouse',
+      });
+
+      const firstHit = evaluateHoverUnderPointer(() => cardA.childImgEl);
+      assert.equal(firstHit?.id, 'movie_101');
+      assert.equal(getHoveredCardState().id, 'movie_101');
+
+      // User scrolls down while cursor stays at (250, 380): active hover dismisses,
+      // then Card B moves underneath the stationary cursor.
+      dismissTitleHoverPreview(false);
+      assert.equal(getHoveredCardState().id, null);
+
+      const hitAfterScroll = evaluateHoverUnderPointer(() => cardB.childImgEl);
+      assert.equal(hitAfterScroll?.id, 'movie_202');
+      assert.equal(getHoveredCardState().id, 'movie_202');
+      assert.equal(getHoveredCardState().anchorEl, cardB.anchorEl);
+
+      // Wait for existing HOVER_DELAY_MS hover-intent delay to complete
+      await new Promise((resolve) => setTimeout(resolve, HOVER_DELAY_MS + 40));
+      assert.equal(getTransformingCardState().id, 'movie_202');
+      assert.equal(getTransformingCardState().anchorEl, cardB.anchorEl);
+    } finally {
+      unregisterHoverPreviewCard(cardA.anchorEl);
+      unregisterHoverPreviewCard(cardB.anchorEl);
+    }
+  });
+
+  it('2. cleans up hover state when scrolling moves empty space under cursor and ignores dragging or touch pointers', () => {
+    globalThis.fetch = (async () => createJsonResponse({})) as typeof fetch;
+
+    const card = createMockCardAnchor({ left: 136, top: 300, width: 300, height: 169 });
+    registerHoverPreviewCard({
+      id: 'tv_303',
+      item: { id: 303, media_type: 'tv', name: 'Card C' },
+      anchorEl: card.anchorEl,
+    });
+
+    try {
+      updateHoverPointerState({
+        x: 220,
+        y: 360,
+        hasPosition: true,
+        isInsideViewport: true,
+        buttons: 0,
+        pointerType: 'mouse',
+      });
+
+      assert.equal(findRegisteredCardAtPoint(220, 360, () => card.childImgEl)?.id, 'tv_303');
+      assert.equal(evaluateHoverUnderPointer(() => card.childImgEl)?.id, 'tv_303');
+      assert.equal(getHoveredCardState().id, 'tv_303');
+
+      // Scroll stops over empty non-card space -> clears hover cleanly
+      const emptyEl = { closest: () => null } as unknown as Element;
+      assert.equal(evaluateHoverUnderPointer(() => emptyEl), null);
+      assert.equal(getHoveredCardState().id, null);
+
+      // Dragging with primary button pressed must NOT activate hover preview
+      updateHoverPointerState({ buttons: 1 });
+      assert.equal(evaluateHoverUnderPointer(() => card.childImgEl), null);
+      assert.equal(getHoveredCardState().id, null);
+
+      // Touch pointer must NOT activate hover preview
+      updateHoverPointerState({ buttons: 0, pointerType: 'touch' });
+      assert.equal(evaluateHoverUnderPointer(() => card.childImgEl), null);
+      assert.equal(getHoveredCardState().id, null);
+    } finally {
+      unregisterHoverPreviewCard(card.anchorEl);
+    }
   });
 });
