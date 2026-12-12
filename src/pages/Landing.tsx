@@ -7,6 +7,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { MiyoroSpinner } from '../components/MiyoroSpinner';
 import { MiyoroWordmark } from '../components/MiyoroWordmark';
 import { getAvatarSrc } from '../config/profileAvatars';
+import { getPortraitImageCandidates, resolveNextFallbackIndex } from '../utils/artwork';
 
 const GoogleIcon = ({ className }: { className?: string }) => (
   <svg className={className} viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
@@ -66,6 +67,42 @@ const useLandingVisibleColumns = (): number => {
   return columnCount;
 };
 
+const LandingPosterTile = ({
+  poster,
+  isInitiallyVisible,
+}: {
+  poster: any;
+  isInitiallyVisible: boolean;
+}) => {
+  const candidates = getPortraitImageCandidates(poster, {
+    tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+    tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+  });
+  const [fallbackIndex, setFallbackIndex] = useState<number | null>(0);
+  const currentSrc =
+    fallbackIndex !== null ? (candidates[fallbackIndex] ?? null) : null;
+
+  return (
+    <div className="w-full relative rounded-xl md:rounded-2xl overflow-hidden aspect-[2/3] shadow-2xl">
+      {currentSrc ? (
+        <img
+          src={currentSrc}
+          alt={poster.title || poster.name || 'Poster'}
+          className="w-full h-full object-cover"
+          loading={isInitiallyVisible ? 'eager' : 'lazy'}
+          decoding="async"
+          onError={() => {
+            setFallbackIndex((prev) => resolveNextFallbackIndex(prev, candidates.length));
+          }}
+        />
+      ) : (
+        <div className="w-full h-full bg-white/5" />
+      )}
+      <div className="absolute inset-0 bg-black/30" />
+    </div>
+  );
+};
+
 const CinematicPosterWall = ({ posters }: { posters: any[] }) => {
   const prefersReducedMotion = useReducedMotion();
   const visibleColumnCount = useLandingVisibleColumns();
@@ -105,20 +142,11 @@ const CinematicPosterWall = ({ posters }: { posters: any[] }) => {
                   Boolean(prefersReducedMotion)
                 );
                 return (
-                  <div key={idx} className="w-full relative rounded-xl md:rounded-2xl overflow-hidden aspect-[2/3] shadow-2xl">
-                    {poster.poster_path ? (
-                      <img
-                        src={poster.poster_path.startsWith('http') ? poster.poster_path : `${IMAGE_BASE_URL_W500}${poster.poster_path}`}
-                        alt={poster.title || 'Poster'}
-                        className="w-full h-full object-cover"
-                        loading={isInitiallyVisible ? 'eager' : 'lazy'}
-                        decoding="async"
-                      />
-                    ) : (
-                      <div className="w-full h-full bg-white/5" />
-                    )}
-                    <div className="absolute inset-0 bg-black/30" />
-                  </div>
+                  <LandingPosterTile
+                    key={`${poster.source || poster.media_type || 'item'}-${poster.id}-${idx}`}
+                    poster={poster}
+                    isInitiallyVisible={isInitiallyVisible}
+                  />
                 );
               })}
             </motion.div>
@@ -160,7 +188,13 @@ export default function Landing() {
           ...(trendingRes.results || []),
           ...(animeRes.results || []),
           ...(moviesRes.results || []),
-        ].filter((p) => p.poster_path);
+        ].filter(
+          (p) =>
+            getPortraitImageCandidates(p, {
+              tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+              tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+            }).length > 0
+        );
 
         for (let i = mixed.length - 1; i > 0; i--) {
           const j = Math.floor(Math.random() * (i + 1));

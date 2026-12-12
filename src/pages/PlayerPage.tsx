@@ -14,6 +14,7 @@ import { buildMovieProviderUrl, buildSeriesProviderUrl, buildAnimeProviderUrl, P
 import { saveWatchProgress, getWatchProgress, getVideoMutedPreference, flushWatchProgress } from '../utils/preferences';
 import { ListVideo, RefreshCw } from 'lucide-react';
 import { LoadingButton } from '../components/MiyoroSpinner';
+import { getLandscapeImageCandidates } from '../utils/artwork';
 
 export default function PlayerPage({ type: propType }: { type?: 'movie' | 'tv' | 'anime' }) {
   const { type: paramType, id, season, episode } = useParams();
@@ -455,10 +456,12 @@ export default function PlayerPage({ type: propType }: { type?: 'movie' | 'tv' |
 
   // Construct dynamic provider options with title, poster, muted preference, and movie metadata
   const mediaTitle = data?.title || data?.name || '';
-  const rawBackdrop = data?.backdrop_path || data?.poster_path;
-  const posterUrl = rawBackdrop
-    ? (rawBackdrop.startsWith('http') ? rawBackdrop : `${IMAGE_BASE_URL_W500}${rawBackdrop}`)
-    : '';
+  const posterUrl =
+    getLandscapeImageCandidates(data, {
+      type,
+      tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+      tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+    })[0] || '';
 
   const isAnimeMovie = type === 'anime' && (data?.anime_format === 'movie' || data?.anilist_raw?.format === 'MOVIE');
   const tmdbMovieId = data?.tmdb_id || data?.fribb_mapping?.tmdbMovieId || (isAnimeMovie ? data?.id : undefined);

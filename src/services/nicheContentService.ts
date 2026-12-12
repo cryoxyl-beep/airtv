@@ -2,6 +2,11 @@ import { fetchAnimeByGenre, fetchAnimeByTag } from '../api/anilist';
 import { fetchByGenre, fetchTVByGenre, IMAGE_BASE_URL_W500, isAnime } from '../api/tmdb';
 import { NICHE_CONFIGS, NicheDefinition } from '../config/nicheConfig';
 import { dedupeItems } from '../utils/dedupe';
+import {
+  formatTmdbImageUrl,
+  getAnilistLandscapeCandidates,
+  getAnilistPortraitCandidates,
+} from '../utils/artwork';
 
 export interface NichePosterItem {
   key: string;
@@ -154,12 +159,10 @@ function toNichePosterItem(item: any, expectedType: 'anime' | 'movie' | 'tv'): N
   if (!item || !item.id) return null;
 
   if (expectedType === 'anime' || item.source === 'anilist') {
-    const anilistCover =
-      item.anilist_raw?.coverImage?.extraLarge ||
-      item.anilist_raw?.coverImage?.large ||
-      (typeof item.poster_path === 'string' && item.poster_path.includes('anilist.co') ? item.poster_path : null);
-
+    const anilistCover = getAnilistPortraitCandidates(item)[0] || null;
     if (!anilistCover) return null;
+
+    const anilistLandscape = getAnilistLandscapeCandidates(item)[0] || anilistCover;
 
     const title =
       item.anilist_raw?.title?.english ||
@@ -183,8 +186,9 @@ function toNichePosterItem(item: any, expectedType: 'anime' | 'movie' | 'tv'): N
       rawItem: {
         ...item,
         source: 'anilist',
+        anilist_poster_path: anilistCover,
         poster_path: anilistCover,
-        backdrop_path: item.backdrop_path || item.anilist_raw?.bannerImage || anilistCover,
+        backdrop_path: anilistLandscape,
       },
     };
   }
@@ -192,12 +196,8 @@ function toNichePosterItem(item: any, expectedType: 'anime' | 'movie' | 'tv'): N
   // Strictly exclude any anime from TMDB movie/TV pools
   if (isAnime(item)) return null;
 
-  const rawPoster = item.poster_path;
-  if (!rawPoster || typeof rawPoster !== 'string') return null;
-
-  const posterUrl = rawPoster.startsWith('http')
-    ? rawPoster
-    : `${IMAGE_BASE_URL_W500}${rawPoster}`;
+  const posterUrl = formatTmdbImageUrl(item.poster_path, IMAGE_BASE_URL_W500);
+  if (!posterUrl) return null;
 
   const title = item.title || item.name || 'Untitled';
   const dateStr = item.release_date || item.first_air_date || '';

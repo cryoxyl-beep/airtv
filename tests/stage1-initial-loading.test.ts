@@ -599,8 +599,11 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
         ),
       ]);
 
-      assert.equal(e1a.backdrop_path, '/tmdb-90101-backdrop.jpg');
-      assert.equal(e1b.backdrop_path, '/tmdb-90101-backdrop.jpg');
+      assert.equal(e1a.backdrop_path, 'https://s4.anilist.co/banner/101.jpg');
+      assert.equal(e1b.backdrop_path, 'https://s4.anilist.co/banner/101.jpg');
+      assert.equal(e1a.poster_path, 'https://s4.anilist.co/cover/101.jpg');
+      assert.equal(e1a.tmdb_id, 90101);
+      assert.equal(e1b.tmdb_id, 90101);
       assert.equal(
         requestedUrls.filter((u) => u.includes('/tv/90101')).length,
         1,
@@ -1159,8 +1162,24 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
       const b2 = animeEnrichmentQueue.enqueue(() => blockerGate, { priority: RequestPriority.VISIBLE_CARD, key: 'b2' });
       const b3 = animeEnrichmentQueue.enqueue(() => blockerGate, { priority: RequestPriority.VISIBLE_CARD, key: 'b3' });
 
-      const itemA = { id: 201, source: 'anilist', media_type: 'anime', title: 'Anime A', poster_path: 'a.jpg', backdrop_path: 'a.jpg', tmdb_enriched: false };
-      const itemB = { id: 202, source: 'anilist', media_type: 'anime', title: 'Anime B', poster_path: 'b.jpg', backdrop_path: 'b.jpg', tmdb_enriched: false };
+      const itemA = {
+        id: 201,
+        source: 'anilist',
+        media_type: 'anime',
+        title: 'Anime A',
+        poster_path: 'https://s4.anilist.co/cover/201.jpg',
+        backdrop_path: 'https://s4.anilist.co/banner/201.jpg',
+        tmdb_enriched: false,
+      };
+      const itemB = {
+        id: 202,
+        source: 'anilist',
+        media_type: 'anime',
+        title: 'Anime B',
+        poster_path: 'https://s4.anilist.co/cover/202.jpg',
+        backdrop_path: 'https://s4.anilist.co/banner/202.jpg',
+        tmdb_enriched: false,
+      };
 
       // Enqueue itemA then itemB at BACKGROUND priority
       const pA = enrichAnimeArtwork(itemA, { priority: RequestPriority.BACKGROUND });
@@ -1175,9 +1194,12 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
       releaseBlockers();
       const [, , , resA, resB1, resB2] = await Promise.all([b1, b2, b3, pA, pB1, pB2]);
 
-      assert.equal(resA.backdrop_path, '/b-92001.jpg');
-      assert.equal(resB1.backdrop_path, '/b-92002.jpg');
-      assert.equal(resB2.backdrop_path, '/b-92002.jpg');
+      assert.equal(resA.backdrop_path, 'https://s4.anilist.co/banner/201.jpg');
+      assert.equal(resB1.backdrop_path, 'https://s4.anilist.co/banner/202.jpg');
+      assert.equal(resB2.backdrop_path, 'https://s4.anilist.co/banner/202.jpg');
+      assert.equal(resA.tmdb_id, 92001);
+      assert.equal(resB1.tmdb_id, 92002);
+      assert.equal(resB2.tmdb_id, 92002);
       assert.deepEqual(
         tmdbExecutionOrder,
         [92002, 92001],
@@ -1283,7 +1305,11 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
         false,
         'RowCard must skip resolveLogo after enrichment confirms no TMDB ID match'
       );
-      assert.equal(searchMultiCalls, 1);
+      assert.equal(
+        searchMultiCalls,
+        0,
+        'Unmapped anime enrichment must never perform unverified TMDB search/multi guessing'
+      );
 
       // Part B: Direct resolveLogo calls on a confirmed unmapped anime negatively cache after 1 search
       const unmappedForLogo = {
@@ -1597,11 +1623,14 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
       assert.equal(failed.backdrop_path, 'https://s4.anilist.co/banner/301.jpg');
       assert.equal(getSeedItem('anime', 301), null, 'Transient failure must not persist enriched state to seedItemStore');
 
-      // 2. TMDB recovers -> retry succeeds and seeds catalog record (without relations)
+      // 2. TMDB recovers -> retry succeeds and seeds catalog record (without relations), preserving AniList artwork
       failTmdb = false;
       const recovered = await enrichAnimeArtwork(failed);
       assert.equal(recovered.tmdb_enriched, true);
-      assert.equal(recovered.backdrop_path, '/tmdb-301-bg.jpg');
+      assert.equal(recovered.tmdb_id, 93001);
+      assert.equal(recovered.backdrop_path, 'https://s4.anilist.co/banner/301.jpg');
+      assert.equal(recovered.poster_path, 'https://s4.anilist.co/cover/301.jpg');
+      assert.equal(recovered.logo_path, 'https://image.tmdb.org/t/p/w500/tmdb-301-logo.png');
       assert.ok(getSeedItem('anime', 301)?.tmdb_enriched);
 
       // 3. User opens Watch page -> fetchAnimeDetails hydrates relations INTO seedItemStore
@@ -1880,10 +1909,10 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
       };
       const enrichedMissing = await enrichAnimeArtwork(confirmedUnmapped);
       assert.equal(enrichedMissing.tmdb_enriched, true);
-      assert.equal(searchCalls, 1);
+      assert.equal(searchCalls, 0, 'Unmapped anime enrichment must never invoke unverified TMDB search/multi');
       const repeatedLogo = await resolveLogo(confirmedUnmapped);
       assert.equal(repeatedLogo, null);
-      assert.equal(searchCalls, 1, 'Confirmed NOT_FOUND + empty search must hit negative logo cache without repeating search');
+      assert.equal(searchCalls, 0, 'Confirmed NOT_FOUND must hit negative logo cache without invoking search/multi');
 
       // Case 2: Simulated network error on Fribb dataset -> UNAVAILABLE, NOT tmdb_enriched, NOT negatively cached, retry recovers!
       resetFribbClientCache();
@@ -1979,7 +2008,8 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
       const recoveredEnriched = await enrichAnimeArtwork(duringNetOutage);
       assert.equal(recoveredEnriched.tmdb_enriched, true);
       assert.equal(recoveredEnriched.tmdb_id, 97201);
-      assert.equal(recoveredEnriched.backdrop_path, '/recovered-72001-b.jpg');
+      assert.equal(recoveredEnriched.backdrop_path, 'https://s4.anilist.co/banner/72001.jpg');
+      assert.equal(recoveredEnriched.poster_path, 'https://s4.anilist.co/cover/72001.jpg');
       assert.equal(
         recoveredEnriched.logo_path,
         'https://image.tmdb.org/t/p/w500/recovered-72001-logo.png'
@@ -2018,23 +2048,24 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
         'Mapped AniList Hero items with tmdb_id (and no in-flight enrichment) may resolve directly by tmdb_id'
       );
 
-      // Behavioral concurrency proof: unmapped anime Slide 0 triggers AT MOST 1 /api/tmdb/search/multi
+      // Behavioral concurrency proof: unmapped anime Slide 0 triggers 0 /api/tmdb/search/multi calls
+      // across enrichment + coalesced resolveLogo
       let searchMultiCalls = 0;
-      let releaseSearch!: () => void;
-      const searchGate = new Promise<void>((resolve) => {
-        releaseSearch = resolve;
+      let releaseFribb!: () => void;
+      const fribbGate = new Promise<void>((resolve) => {
+        releaseFribb = resolve;
       });
 
       globalThis.fetch = (async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes('anime-list-mini.json')) {
+          await fribbGate;
           return createJsonResponse([
             { anilist_id: 999999, themoviedb_id: { tv: 999999 }, type: 'TV' },
           ]);
         }
         if (url.includes('/api/tmdb/search/multi')) {
           searchMultiCalls++;
-          await searchGate;
           return createJsonResponse({ results: [] });
         }
         return createJsonResponse({ results: [], logos: [] });
@@ -2051,11 +2082,11 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
       };
 
       const enrichmentPromise = enrichHeroSlideItem(heroAnimeSlide0);
-      // Wait for enrichment to enter in-flight search/multi
+      // Wait for enrichment to enter in-flight Fribb lookup
       await new Promise((r) => setTimeout(r, 20));
 
       // While enrichment is in flight, shouldResolveHeroLogo MUST return false even if a tmdb_id were present,
-      // AND a concurrent resolveLogo call must coalesce onto the in-flight enrichment instead of duplicating search/multi.
+      // AND a concurrent resolveLogo call must coalesce onto the in-flight enrichment instead of calling search/multi.
       assert.equal(
         shouldResolveHeroLogo({ ...heroAnimeSlide0, tmdb_id: 99999 }),
         false,
@@ -2063,15 +2094,16 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
       );
       const concurrentLogoPromise = resolveLogo(heroAnimeSlide0, { priority: RequestPriority.HERO });
 
-      releaseSearch();
+      releaseFribb();
       const [enrichedSlide, logoResult] = await Promise.all([enrichmentPromise, concurrentLogoPromise]);
 
       assert.equal(enrichedSlide.tmdb_enriched, true);
+      assert.equal(enrichedSlide.backdrop_path, 'https://s4.anilist.co/banner/73002.jpg');
       assert.equal(logoResult, null);
       assert.equal(
         searchMultiCalls,
-        1,
-        `Unmapped anime Slide 0 must execute at most 1 /api/tmdb/search/multi across enrichment + resolveLogo; got ${searchMultiCalls}`
+        0,
+        `Unmapped anime Slide 0 must execute 0 /api/tmdb/search/multi calls across enrichment + resolveLogo; got ${searchMultiCalls}`
       );
 
       // Transient Fribb failure on Anime Hero tab remains retryable on next active load
@@ -2135,7 +2167,9 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
       unsub();
 
       assert.ok(recoveredHeroSlide, 'Transiently failed Anime Hero Slide 0 must retry and enrich once Fribb recovers');
-      assert.equal(recoveredHeroSlide.backdrop_path, '/hero-97310-b.jpg');
+      assert.equal(recoveredHeroSlide.tmdb_id, 97310);
+      assert.equal(recoveredHeroSlide.backdrop_path, 'https://s4.anilist.co/banner/73010.jpg');
+      assert.equal(recoveredHeroSlide.poster_path, 'https://s4.anilist.co/cover/73010.jpg');
       assert.equal(
         recoveredHeroSlide.logo_path,
         'https://image.tmdb.org/t/p/w500/hero-97310-logo.png'
@@ -2272,8 +2306,8 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
         media_type: 'anime',
         title: 'Base Anime Title',
         name: 'Base Anime Name',
-        backdrop_path: '/base-backdrop.jpg',
-        poster_path: '/base-poster.jpg',
+        backdrop_path: 'https://s4.anilist.co/banner/950.jpg',
+        poster_path: 'https://s4.anilist.co/cover/950.jpg',
         overview: 'Base overview text',
         description: 'Base rich description text',
         release_date: '2024-04-01',
@@ -2303,8 +2337,8 @@ describe('Stage 1 — Initial Loading Performance Optimization', () => {
         assert.equal(merged.first_air_date, '2024-04-01');
         assert.equal(merged.trailer, 'yt-base-trailer');
         assert.equal(merged.overview, 'Base overview text');
-        assert.equal(merged.backdrop_path, '/base-backdrop.jpg');
-        assert.equal(merged.poster_path, '/base-poster.jpg');
+        assert.equal(merged.backdrop_path, 'https://s4.anilist.co/banner/950.jpg');
+        assert.equal(merged.poster_path, 'https://s4.anilist.co/cover/950.jpg');
         assert.equal(merged.title, 'Base Anime Title');
         assert.equal(merged.name, 'Base Anime Name');
         assert.equal(merged.logo_path, 'https://image.tmdb.org/t/p/w500/base-logo.png');

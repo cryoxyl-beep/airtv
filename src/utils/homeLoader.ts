@@ -17,6 +17,7 @@ import {
 } from '../api/tmdb';
 import { dedupeItems } from './dedupe';
 import { RequestPriority } from './networkPriority';
+import { isAnimeItem, sanitizeAnimeArtworkFields } from './artwork';
 
 export type HomeTab = 'home' | 'shows' | 'movies' | 'anime';
 
@@ -249,6 +250,10 @@ export const mergeHeroEnrichedItem = (
 
   if (mediaType) {
     merged.media_type = mediaType;
+  }
+
+  if (isAnimeItem(baseItem, mediaType) || isAnimeItem(merged, mediaType)) {
+    return sanitizeAnimeArtworkFields(merged, baseItem);
   }
 
   return merged;

@@ -6,6 +6,12 @@ import { enrichAnimeArtwork } from '../api/anilist';
 import { buildAnimeEpisodeList } from '../api/animeResolver';
 import { dedupeItems } from '../utils/dedupe';
 import {
+  getLandscapeImageCandidates,
+  getPortraitImageCandidates,
+  hasDisplayableCardArtwork,
+  resolveNextFallbackIndex,
+} from '../utils/artwork';
+import {
   RequestPriority,
   getCardObserverRootMargin,
 } from '../utils/networkPriority';
@@ -121,6 +127,7 @@ export const RowCard: React.FC<{
   isFirstRow?: boolean;
 }> = React.memo(({ item, isTop10 = false, index, isGridCard = false, hideTitleWithLogo = false, cardWidth, isFirstRow = false }) => {
   const [displayItem, setDisplayItem] = useState<any>(item);
+  const [imageFallbackIndex, setImageFallbackIndex] = useState<number | null>(0);
   const initialLogo = isTop10 ? null : getCachedLogo(item);
   const [logo, setLogo] = useState<string | null>(initialLogo);
   const [loadingLogo, setLoadingLogo] = useState(false);
@@ -136,6 +143,7 @@ export const RowCard: React.FC<{
 
   useEffect(() => {
     setDisplayItem(item);
+    setImageFallbackIndex(0);
     const cached = isTop10 ? null : getCachedLogo(item);
     setLogo(cached);
     setLoadingLogo(false);
@@ -163,8 +171,8 @@ export const RowCard: React.FC<{
     };
   }, [isTop10, isVisible, logo, needsAnimeEnrichment]);
 
-  // Demand-driven bounded TMDB artwork enrichment for visible AniList cards
-  // AniList artwork displays immediately; TMDB landscape backdrop & logo upgrade progressively once ready
+  // Demand-driven bounded TMDB metadata & HD clear logo enrichment for visible AniList cards.
+  // AniList portrait and landscape artwork remain strictly AniList-native and never swap to TMDB.
   useEffect(() => {
     if (!isVisible || !needsAnimeEnrichment) return;
 
@@ -257,15 +265,22 @@ export const RowCard: React.FC<{
     }
   };
 
-  const posterImg = displayItem.poster_path
-    ? (displayItem.poster_path.startsWith('http') ? displayItem.poster_path : `${IMAGE_BASE_URL_W500}${displayItem.poster_path}`)
-    : (displayItem.backdrop_path?.startsWith('http') ? displayItem.backdrop_path : `${IMAGE_BASE_URL_W500}${displayItem.backdrop_path}`);
+  const imageCandidates = useMemo(
+    () =>
+      isTop10
+        ? getPortraitImageCandidates(displayItem, {
+            tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+            tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+          })
+        : getLandscapeImageCandidates(displayItem, {
+            tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+            tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+          }),
+    [displayItem, isTop10]
+  );
 
-  const backdropImg = displayItem.backdrop_path
-    ? (displayItem.backdrop_path.startsWith('http') ? displayItem.backdrop_path : `${IMAGE_BASE_URL_W500}${displayItem.backdrop_path}`)
-    : posterImg;
-
-  const currentImg = isTop10 ? posterImg : backdropImg;
+  const currentImg =
+    imageFallbackIndex !== null ? (imageCandidates[imageFallbackIndex] ?? null) : null;
 
   const handleCardClick = () => {
     if (displayItem.source === 'anilist') {
@@ -303,15 +318,27 @@ export const RowCard: React.FC<{
         isTop10 ? 'w-full h-full rounded-lg' : 'w-full aspect-video rounded-xl'
       }`}
     >
-      <img
-        src={currentImg}
-        alt={displayItem.title || displayItem.name}
-        className="w-full h-full object-cover"
-        loading={isInitialCriticalCard ? "eager" : "lazy"}
-        fetchPriority={isFirstRow && index < 4 ? "high" : "auto"}
-        decoding="async"
-        draggable={false}
-      />
+      {currentImg ? (
+        <img
+          src={currentImg}
+          alt={displayItem.title || displayItem.name}
+          className="w-full h-full object-cover"
+          loading={isInitialCriticalCard ? "eager" : "lazy"}
+          fetchPriority={isFirstRow && index < 4 ? "high" : "auto"}
+          decoding="async"
+          draggable={false}
+          onError={() => {
+            setImageFallbackIndex((prev) =>
+              resolveNextFallbackIndex(prev, imageCandidates.length)
+            );
+          }}
+        />
+      ) : (
+        <div
+          aria-hidden="true"
+          className="w-full h-full bg-gradient-to-br from-[#1f2128] via-[#15161c] to-[#0f1014]"
+        />
+      )}
 
       <RatingRing value={displayItem.vote_average ?? displayItem.rating ?? (displayItem.averageScore ? displayItem.averageScore / 10 : null)} corner="top-right" className="z-30" />
 
@@ -405,9 +432,7 @@ const Row = React.memo(function Row({ title, items, isTop10 = false, isFirstRow 
 
   const uniqueItems = useMemo(() => {
     const deduped = dedupeItems(items || []);
-    const filtered = deduped.filter((item) =>
-      isTop10 ? Boolean(item.poster_path || item.backdrop_path) : Boolean(item.backdrop_path)
-    );
+    const filtered = deduped.filter((item) => hasDisplayableCardArtwork(item, isTop10));
     return isTop10 ? filtered.slice(0, 10) : filtered;
   }, [items, isTop10]);
 
@@ -575,6 +600,11 @@ const Row = React.memo(function Row({ title, items, isTop10 = false, isFirstRow 
   const showLeftNav = hoveredEdge === 'left' && canScrollLeft && !isDragging && displayedItems.length > 0;
   const showRightNav = hoveredEdge === 'right' && canScrollRight && !isDragging && displayedItems.length > 0;
   const skeletonCount = isTop10 ? 6 : Math.max(4, rowMetrics.columns || 4);
+
+  // If items were provided but none have valid same-provider artwork, avoid trapping the row in permanent skeletons
+  if (Array.isArray(items) && items.length > 0 && uniqueItems.length === 0) {
+    return null;
+  }
 
   return (
     <div

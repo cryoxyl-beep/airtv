@@ -7,6 +7,7 @@ import {
 } from '../utils/preferences';
 import { getAnimeNameAndSeason } from '../api/animeRelations';
 import type { AnimeFranchiseGroup } from '../api/animeFranchise';
+import { getLandscapeImageCandidates, resolveNextFallbackIndex } from '../utils/artwork';
 
 interface WatchPageProps {
   item: any;
@@ -88,6 +89,11 @@ export default function WatchPage({
   const [isMuted, setIsMuted] = useState(getVideoMutedPreference());
   const [initialMuted] = useState(isMuted);
   const [canReveal, setCanReveal] = useState(false);
+  const [backdropFallbackIndex, setBackdropFallbackIndex] = useState<number | null>(0);
+
+  useEffect(() => {
+    setBackdropFallbackIndex(0);
+  }, [item?.id, type]);
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
   const isPlayingRef = useRef(false);
@@ -283,8 +289,16 @@ export default function WatchPage({
     );
   };
 
-  // Determine backdrop and current episode metadata
-  const backdropPath = item?.backdrop_path;
+  // Determine provider-strict backdrop candidates and current episode metadata
+  const backdropCandidates = getLandscapeImageCandidates(item, {
+    type,
+    tmdbBackdropBaseUrl: IMAGE_BASE_URL,
+    tmdbPosterBaseUrl: IMAGE_BASE_URL,
+  });
+  const activeBackdropUrl =
+    backdropFallbackIndex !== null
+      ? (backdropCandidates[backdropFallbackIndex] ?? null)
+      : null;
   const isTrailerVisible = trailerPlaying && canReveal && !trailerEnded && trailerKey !== null;
 
   // Always show only the series or anime or movie description, never episode titles or descriptions
@@ -353,11 +367,16 @@ export default function WatchPage({
           isTrailerVisible ? 'opacity-0' : 'opacity-100'
         }`}
       >
-        {backdropPath ? (
+        {activeBackdropUrl ? (
           <img
-            src={backdropPath.startsWith('http') ? backdropPath : `${IMAGE_BASE_URL}${backdropPath}`}
+            src={activeBackdropUrl}
             alt={item?.title || item?.name || 'Backdrop'}
             className="w-full h-full object-cover object-center"
+            onError={() => {
+              setBackdropFallbackIndex((prev) =>
+                resolveNextFallbackIndex(prev, backdropCandidates.length)
+              );
+            }}
           />
         ) : (
           <div className="w-full h-full bg-[#111]" />

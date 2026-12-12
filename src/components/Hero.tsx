@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom';
 import { IMAGE_BASE_URL, fetchTrailer, resolveLogo, getCachedLogo, isAnimeEnrichmentInFlight } from '../api/tmdb';
 import { RequestPriority } from '../utils/networkPriority';
 import { enrichHeroSlideItem, mergeHeroEnrichedItem } from '../utils/homeLoader';
+import { getLandscapeImageCandidates, resolveNextFallbackIndex } from '../utils/artwork';
 import HeroSkeleton from './HeroSkeleton';
 import {
   AmbientColor,
@@ -110,12 +111,16 @@ export default function Hero({ items, isActive = true }: HeroProps) {
   const [prevSignature, setPrevSignature] = useState(itemsSignature);
   const [loadedSlideIndices, setLoadedSlideIndices] = useState<number[]>([0]);
   const [enrichedSlides, setEnrichedSlides] = useState<Record<string, any>>({});
+  const [slideBackdropFallbackIndex, setSlideBackdropFallbackIndex] = useState<
+    Record<string, number | null>
+  >({});
 
   if (itemsSignature !== prevSignature) {
     setPrevSignature(itemsSignature);
     setActiveIndex(0);
     setLoadedSlideIndices([0]);
     setEnrichedSlides({});
+    setSlideBackdropFallbackIndex({});
   }
 
   const [trailerKey, setTrailerKey] = useState<string | null>(null);
@@ -582,10 +587,20 @@ export default function Hero({ items, isActive = true }: HeroProps) {
               ? mergeHeroEnrichedItem(item, enrichedSlides[slideKey])
               : item;
             const isVisible = isSlideActive && !isTrailerVisible;
-            return (
+            const backdropCandidates = getLandscapeImageCandidates(displaySlideItem, {
+              tmdbBackdropBaseUrl: IMAGE_BASE_URL,
+              tmdbPosterBaseUrl: IMAGE_BASE_URL,
+            });
+            const currentFallbackIdx =
+              slideKey in slideBackdropFallbackIndex ? slideBackdropFallbackIndex[slideKey] : 0;
+            const slideBackdropSrc =
+              currentFallbackIdx !== null
+                ? (backdropCandidates[currentFallbackIdx] ?? null)
+                : null;
+            return slideBackdropSrc ? (
               <img 
                 key={`base-${item.id}`}
-                src={(displaySlideItem.backdrop_path?.startsWith('http') ? displaySlideItem.backdrop_path : `${IMAGE_BASE_URL}${displaySlideItem.backdrop_path}`)} 
+                src={slideBackdropSrc} 
                 alt={displaySlideItem.title || displaySlideItem.name} 
                 loading={isSlideActive ? "eager" : "lazy"}
                 decoding="async"
@@ -595,7 +610,22 @@ export default function Hero({ items, isActive = true }: HeroProps) {
                     triggerActiveAmbientExtraction(displaySlideItem, e.currentTarget);
                   }
                 }}
+                onError={() => {
+                  setSlideBackdropFallbackIndex((prev) => ({
+                    ...prev,
+                    [slideKey]: resolveNextFallbackIndex(
+                      slideKey in prev ? prev[slideKey] : 0,
+                      backdropCandidates.length
+                    ),
+                  }));
+                }}
                 className={`absolute inset-0 w-full h-full object-cover object-top transition-opacity duration-700 ease-in-out ${isVisible ? 'opacity-100' : 'opacity-0'}`}
+              />
+            ) : (
+              <div
+                key={`base-fallback-${item.id}`}
+                aria-hidden="true"
+                className={`absolute inset-0 w-full h-full bg-gradient-to-br from-[#16171d] via-[#0e0f14] to-[#08080a] transition-opacity duration-700 ease-in-out ${isVisible ? 'opacity-100' : 'opacity-0'}`}
               />
             );
           })}

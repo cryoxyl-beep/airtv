@@ -11,6 +11,7 @@ import MoreEpisodesPopover from '../components/MoreEpisodesPopover';
 import AnimeFranchisePopover from '../components/AnimeFranchisePopover';
 import WatchPageSkeleton from '../components/WatchPageSkeleton';
 import { getWatchProgress, saveWatchProgress } from '../utils/preferences';
+import { getLandscapeImageCandidates, sanitizeAnimeArtworkFields } from '../utils/artwork';
 
 interface WatchPageProps {
   type: 'movie' | 'tv' | 'anime';
@@ -21,8 +22,12 @@ export default function WatchPage({ type }: WatchPageProps) {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const initialSeed =
+  const rawInitialSeed =
     (location.state as any)?.item || (id ? getSeedItem(type, parseInt(id, 10)) : null);
+  const initialSeed =
+    type === 'anime' && rawInitialSeed
+      ? sanitizeAnimeArtworkFields(rawInitialSeed)
+      : rawInitialSeed;
 
   const [data, setData] = useState<any>(initialSeed);
   const [resolvedLogoUrl, setResolvedLogoUrl] = useState<string | null>(() =>
@@ -514,7 +519,11 @@ export default function WatchPage({ type }: WatchPageProps) {
           title={data.title || data.name || 'Episodes'}
           item={data}
           logoUrl={resolvedLogoUrl}
-          backdropPath={data.backdrop_path}
+          backdropPath={
+            type === 'anime'
+              ? getLandscapeImageCandidates(data, { type: 'anime' })[0]
+              : data.backdrop_path
+          }
           seasons={type === 'tv' ? data.seasons || [] : animeSeasons}
           selectedSeason={selectedPopoverSeason}
           activePlayingSeason={resolvedSeason}

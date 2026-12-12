@@ -19,6 +19,11 @@ import {
   getWatchProgress,
 } from '../utils/preferences';
 import RatingRing from './MiyoroRatingRing';
+import {
+  getLandscapeImageCandidates,
+  resolveNextFallbackIndex,
+  sanitizeAnimeArtworkFields,
+} from '../utils/artwork';
 
 // Hover-intent & Netflix-style same-card transformation timings
 export const HOVER_DELAY_MS = 380;
@@ -1017,6 +1022,7 @@ export const TitleHoverPreviewPortal: React.FC = () => {
   const [inLib, setInLib] = useState(false);
   const [liked, setLiked] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
+  const [imgFallbackIndex, setImgFallbackIndex] = useState<number | null>(0);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const exitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1242,11 +1248,13 @@ export const TitleHoverPreviewPortal: React.FC = () => {
       setDetails(null);
       setLogoState(null);
       setImgLoaded(false);
+      setImgFallbackIndex(0);
       return;
     }
 
     const { item, id } = renderedTarget;
     setImgLoaded(false);
+    setImgFallbackIndex(0);
 
     const mediaType = resolveMediaType(item);
     setInLib(isInLibrary(mediaType, item.id));
@@ -1312,7 +1320,9 @@ export const TitleHoverPreviewPortal: React.FC = () => {
   const isExitingPhase = animPhase === 'exiting';
   const reducedMotion = prefersReducedMotion();
   const mediaType = resolveMediaType(item);
-  const merged = details ? { ...item, ...details } : item;
+  const rawMerged = details ? { ...item, ...details } : item;
+  const merged =
+    mediaType === 'anime' ? sanitizeAnimeArtworkFields(rawMerged, item) : rawMerged;
 
   const title =
     merged.title ||
@@ -1321,24 +1331,14 @@ export const TitleHoverPreviewPortal: React.FC = () => {
     merged.original_name ||
     'Untitled';
 
-  const rawBackdrop =
-    merged.backdrop_path ||
-    item.backdrop_path ||
-    merged.poster_path ||
-    item.poster_path;
-  const rawPoster = merged.poster_path || item.poster_path || rawBackdrop;
+  const landscapeCandidates = getLandscapeImageCandidates(merged, {
+    type: mediaType,
+    tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+    tmdbPosterBaseUrl: IMAGE_BASE_URL,
+  });
 
-  const backdropUrl = rawBackdrop
-    ? rawBackdrop.startsWith('http')
-      ? rawBackdrop
-      : `${IMAGE_BASE_URL_W500}${rawBackdrop}`
-    : '';
-
-  const fallbackUrl = rawPoster
-    ? rawPoster.startsWith('http')
-      ? rawPoster
-      : `${IMAGE_BASE_URL}${rawPoster}`
-    : '';
+  const backdropUrl =
+    imgFallbackIndex !== null ? (landscapeCandidates[imgFallbackIndex] ?? null) : null;
 
   const typeLabel =
     mediaType === 'anime' ? 'Anime' : mediaType === 'tv' ? 'Series' : 'Movie';
@@ -1512,13 +1512,10 @@ export const TitleHoverPreviewPortal: React.FC = () => {
                 : `transform ${COLLAPSE_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1)`,
             }}
             className="w-full h-full object-cover"
-            onError={(e) => {
-              if (
-                fallbackUrl &&
-                (e.currentTarget as HTMLImageElement).src !== fallbackUrl
-              ) {
-                (e.currentTarget as HTMLImageElement).src = fallbackUrl;
-              }
+            onError={() => {
+              setImgFallbackIndex((prev) =>
+                resolveNextFallbackIndex(prev, landscapeCandidates.length)
+              );
             }}
           />
         ) : (

@@ -8,8 +8,12 @@ import {
   registerInFlightAnimeEnrichment,
   markAnimeLogoUnavailable,
 } from './tmdb';
-import { isValidTmdbId, sanitizeTmdbTitleFallbackQuery, tmdbProxyFetch } from './tmdbProxy';
+import { isValidTmdbId, tmdbProxyFetch } from './tmdbProxy';
 import { indexedDbCache } from '../lib/cache/indexedDbCache';
+import {
+  getAnilistExplicitBannerUrl,
+  sanitizeAnimeArtworkFields,
+} from '../utils/artwork';
 import {
   PriorityTaskQueue,
   RequestPriority,
@@ -301,9 +305,11 @@ async function fetchAndPersistTmdbAnimeMedia(
     if (res.ok) {
       const data = await res.json();
       const bestLogo = extractBestLogoPath(data.images?.logos || []);
+      // Strict image-source compliance: never store or apply TMDB posters/backdrops for anime.
+      // Preserve schema compatibility (poster_path/backdrop_path nullable) for logo caching only.
       const result: TmdbAnimeMediaCache = {
-        poster_path: data.poster_path || null,
-        backdrop_path: data.backdrop_path || null,
+        poster_path: null,
+        backdrop_path: null,
         logo_path: bestLogo ? `${IMAGE_BASE_URL_W500}${bestLogo}` : null,
       };
 
@@ -558,11 +564,12 @@ export const fetchAniList = async (
 
 const buildBaseNormalizedAnime = (
   media: any,
-  options: { preserveAnilistPoster?: boolean } = {}
+  _options: { preserveAnilistPoster?: boolean } = {}
 ): any => {
   if (!media) return null;
 
   const nativeCoverUrl = extractAnilistNativeCover(media);
+  const nativeBannerUrl = getAnilistExplicitBannerUrl(media);
   const normalizedCoverImage = media.coverImage
     ? {
         extraLarge: media.coverImage.extraLarge || null,
@@ -576,17 +583,13 @@ const buildBaseNormalizedAnime = (
   const isMovieFormat = media.format === 'MOVIE';
   const defaultType = isMovieFormat ? 'movie' : 'tv';
 
-  // If this anime was already enriched and cached in seedItemStore, reuse its artwork synchronously
+  // Reuse cached TMDB ID mapping & HD clear logo synchronously, but NEVER copy TMDB posters/backdrops.
+  // Anime portrait and landscape artwork are strictly AniList-native at all times.
   const existing = getSeedItem('anime', media.id);
   const hasCachedEnrichment = Boolean(existing && existing.tmdb_enriched);
 
-  const posterPath = options.preserveAnilistPoster
-    ? nativeCoverUrl
-    : (hasCachedEnrichment && existing.poster_path ? existing.poster_path : nativeCoverUrl);
-  const backdropPath =
-    (hasCachedEnrichment && existing.backdrop_path) ||
-    media.bannerImage ||
-    nativeCoverUrl;
+  const posterPath = nativeCoverUrl;
+  const backdropPath = nativeBannerUrl || nativeCoverUrl;
   const logoPath = hasCachedEnrichment ? (existing.logo_path || null) : null;
 
   return {
@@ -607,6 +610,7 @@ const buildBaseNormalizedAnime = (
     overview: media.description?.replace(/<[^>]*>?/gm, ''),
     coverImage: normalizedCoverImage,
     anilist_poster_path: nativeCoverUrl,
+    anilist_banner_path: nativeBannerUrl,
     poster_path: posterPath,
     backdrop_path: backdropPath,
     logo_path: logoPath,
@@ -636,8 +640,9 @@ export interface EnrichAnimeArtworkOptions {
 }
 
 /**
- * Demand-driven, bounded, deduplicated TMDB artwork enrichment for a single AniList item.
- * Always preserves AniList fallback artwork if TMDB is unavailable or fails.
+ * Demand-driven, bounded, deduplicated TMDB metadata & HD clear logo enrichment for a single AniList item.
+ * Strict image-source compliance: anime portrait posters and landscape artwork ALWAYS remain AniList-native
+ * and are NEVER replaced with TMDB posters or backdrops.
  */
 export const enrichAnimeArtwork = async (
   item: any,
@@ -648,45 +653,54 @@ export const enrichAnimeArtwork = async (
   }
 
   const priority = options.priority ?? RequestPriority.VISIBLE_CARD;
-  const preserveAnilistPoster = Boolean(options.preserveAnilistPoster);
   const existingSeed = getSeedItem('anime', item.id);
+  const sanitizedItem = sanitizeAnimeArtworkFields(item, existingSeed);
 
-  if (item.tmdb_enriched) {
-    if (!preserveAnilistPoster && item.anilist_raw?.relations && !existingSeed?.anilist_raw?.relations) {
-      setSeedItem('anime', item.id, item);
+  if (sanitizedItem.tmdb_enriched) {
+    const seedWasContaminated =
+      Boolean(existingSeed) &&
+      (existingSeed.poster_path !== sanitizedItem.poster_path ||
+        existingSeed.backdrop_path !== sanitizedItem.backdrop_path);
+    if (
+      seedWasContaminated ||
+      (sanitizedItem.anilist_raw?.relations && !existingSeed?.anilist_raw?.relations)
+    ) {
+      setSeedItem('anime', item.id, sanitizedItem);
     }
-    if (preserveAnilistPoster && item.anilist_poster_path) {
-      return { ...item, poster_path: item.anilist_poster_path };
-    }
-    return item;
+    return sanitizedItem;
   }
 
   if (existingSeed && existingSeed.tmdb_enriched) {
-    const mergedRaw = item.anilist_raw?.relations
-      ? item.anilist_raw
-      : existingSeed.anilist_raw || item.anilist_raw;
-    const mergedFromSeed = {
-      ...item,
-      tmdb_id: existingSeed.tmdb_id,
-      tmdb_type: existingSeed.tmdb_type,
-      tmdb_season: existingSeed.tmdb_season,
-      anime_format: existingSeed.tmdb_type || item.anime_format,
-      fribb_mapping: existingSeed.fribb_mapping || item.fribb_mapping,
-      poster_path: preserveAnilistPoster
-        ? item.anilist_poster_path || item.poster_path
-        : existingSeed.poster_path || item.poster_path,
-      backdrop_path: existingSeed.backdrop_path || item.backdrop_path,
-      logo_path: existingSeed.logo_path || item.logo_path || null,
-      anilist_raw: mergedRaw,
-      tmdb_enriched: true,
-    };
-    if (!preserveAnilistPoster && item.anilist_raw?.relations && !existingSeed.anilist_raw?.relations) {
+    const mergedRaw = sanitizedItem.anilist_raw?.relations
+      ? sanitizedItem.anilist_raw
+      : existingSeed.anilist_raw || sanitizedItem.anilist_raw;
+    const mergedFromSeed = sanitizeAnimeArtworkFields(
+      {
+        ...sanitizedItem,
+        tmdb_id: existingSeed.tmdb_id,
+        tmdb_type: existingSeed.tmdb_type,
+        tmdb_season: existingSeed.tmdb_season,
+        anime_format: existingSeed.tmdb_type || sanitizedItem.anime_format,
+        fribb_mapping: existingSeed.fribb_mapping || sanitizedItem.fribb_mapping,
+        logo_path: existingSeed.logo_path || sanitizedItem.logo_path || null,
+        anilist_raw: mergedRaw,
+        tmdb_enriched: true,
+      },
+      existingSeed
+    );
+    const seedWasContaminated =
+      existingSeed.poster_path !== mergedFromSeed.poster_path ||
+      existingSeed.backdrop_path !== mergedFromSeed.backdrop_path;
+    if (
+      seedWasContaminated ||
+      (sanitizedItem.anilist_raw?.relations && !existingSeed.anilist_raw?.relations)
+    ) {
       setSeedItem('anime', item.id, mergedFromSeed);
     }
     return mergedFromSeed;
   }
 
-  const dedupeKey = `anime_enrich_${item.id}${preserveAnilistPoster ? '_keep_poster' : ''}`;
+  const dedupeKey = `anime_enrich_${item.id}`;
   const existingInFlight = inFlightAnimeEnrichment.get(dedupeKey);
   if (existingInFlight) {
     if (priority < existingInFlight.priority) {
@@ -714,7 +728,7 @@ export const enrichAnimeArtwork = async (
   };
 
   const tracked: InFlightAnimeEnrichmentEntry = {
-    promise: Promise.resolve(item),
+    promise: Promise.resolve(sanitizedItem),
     priority,
     activeQueueKeys: new Set<string>(),
     activeTmdbMediaKey: null,
@@ -724,10 +738,10 @@ export const enrichAnimeArtwork = async (
     let hadTransientFailure = false;
     let fribbUnavailable = false;
     try {
-      let mapping = item.fribb_mapping;
+      let mapping = sanitizedItem.fribb_mapping;
       if (!mapping) {
         try {
-          const resolution = await resolveAnimeMappingWithStatus(item.id);
+          const resolution = await resolveAnimeMappingWithStatus(sanitizedItem.id);
           if (resolution.status === 'UNAVAILABLE') {
             fribbUnavailable = true;
           } else {
@@ -738,81 +752,29 @@ export const enrichAnimeArtwork = async (
         }
       }
 
-      const title =
-        item.title ||
-        item.name ||
-        item.anilist_raw?.title?.english ||
-        item.anilist_raw?.title?.romaji;
-      const isMovieFormat = item.format === 'MOVIE' || mapping?.type === 'MOVIE';
-      let tmdbId =
-        item.tmdb_id ||
+      const isMovieFormat = sanitizedItem.format === 'MOVIE' || mapping?.type === 'MOVIE';
+      const tmdbId =
+        sanitizedItem.tmdb_id ||
         (isMovieFormat && mapping?.tmdbMovieId
           ? mapping.tmdbMovieId
           : mapping?.tmdbTvId || mapping?.tmdbMovieId);
-      let tmdbType =
-        item.tmdb_id && item.tmdb_type
-          ? item.tmdb_type
+      const tmdbType =
+        sanitizedItem.tmdb_id && sanitizedItem.tmdb_type
+          ? sanitizedItem.tmdb_type
           : isMovieFormat && mapping?.tmdbMovieId
           ? 'movie'
           : mapping?.tmdbTvId
           ? 'tv'
           : 'movie';
-      const tmdbSeason = item.tmdb_season ?? mapping?.seasonMappingTVDB;
+      const tmdbSeason = sanitizedItem.tmdb_season ?? mapping?.seasonMappingTVDB;
 
-      if (!tmdbId && title) {
-        const clean = sanitizeTmdbTitleFallbackQuery(title);
-        if (clean) {
-          const searchKey = `${dedupeKey}_search`;
-          tracked.activeQueueKeys.add(searchKey);
-          try {
-            const searchOutcome = await animeEnrichmentQueue.enqueue(
-              async (): Promise<{ match: any | null; transientError: boolean }> => {
-                try {
-                  const res = await tmdbProxyFetch('search/multi', {
-                    include_adult: false,
-                    language: 'en-US',
-                    query: clean,
-                  });
-                  if (res.ok) {
-                    const sData = await res.json();
-                    const match =
-                      sData.results?.find(
-                        (r: any) => r.media_type === 'tv' || r.media_type === 'movie'
-                      ) || null;
-                    return { match, transientError: false };
-                  }
-                  if (res.status === 404) {
-                    return { match: null, transientError: false };
-                  }
-                  return { match: null, transientError: true };
-                } catch {
-                  return { match: null, transientError: true };
-                }
-              },
-              { priority: tracked.priority, key: searchKey }
-            );
-
-            if (searchOutcome.transientError) {
-              hadTransientFailure = true;
-            } else if (searchOutcome.match) {
-              tmdbId = searchOutcome.match.id;
-              tmdbType = searchOutcome.match.media_type;
-            }
-          } finally {
-            tracked.activeQueueKeys.delete(searchKey);
-          }
-        }
-      }
-
-      // If Fribb was unavailable and fallback search did not establish a definitive TMDB match,
-      // treat this as a transient unresolved outcome (do not mark tmdb_enriched=true or negatively cache).
+      // If Fribb was unavailable and no existing TMDB ID was present, treat as transient so it can retry later.
+      // Never use unverified TMDB search/multi title guessing for anime enrichment.
       if (!tmdbId && fribbUnavailable) {
         hadTransientFailure = true;
       }
 
-      let poster_path = item.poster_path;
-      let backdrop_path = item.backdrop_path;
-      let logo_path = item.logo_path || null;
+      let logo_path = sanitizedItem.logo_path || null;
 
       if (tmdbId && tmdbType) {
         const tmdbKey = `tmdb_anime_v2_${tmdbType}_${tmdbId}`;
@@ -821,10 +783,7 @@ export const enrichAnimeArtwork = async (
         try {
           const tmdbResult = await fetchTmdbImages(tmdbId, tmdbType, tracked.priority);
           if (tmdbResult.status === 'ok') {
-            if (!preserveAnilistPoster && tmdbResult.data.poster_path) {
-              poster_path = tmdbResult.data.poster_path;
-            }
-            if (tmdbResult.data.backdrop_path) backdrop_path = tmdbResult.data.backdrop_path;
+            // ONLY read HD clear logo from TMDB; never apply TMDB poster_path or backdrop_path to anime.
             if (tmdbResult.data.logo_path) logo_path = tmdbResult.data.logo_path;
           } else if (tmdbResult.status === 'transient_error') {
             hadTransientFailure = true;
@@ -835,62 +794,58 @@ export const enrichAnimeArtwork = async (
         }
       }
 
-      const latestSeed = getSeedItem('anime', item.id);
-      const mergedRaw = item.anilist_raw?.relations
-        ? item.anilist_raw
+      const latestSeed = getSeedItem('anime', sanitizedItem.id);
+      const mergedRaw = sanitizedItem.anilist_raw?.relations
+        ? sanitizedItem.anilist_raw
         : latestSeed?.anilist_raw?.relations
         ? latestSeed.anilist_raw
-        : item.anilist_raw;
+        : sanitizedItem.anilist_raw;
 
       if (hadTransientFailure) {
-        // Preserve AniList fallback artwork and keep tmdb_enriched=false so transient failures remain retryable
-        return {
-          ...item,
+        // Preserve AniList artwork and keep tmdb_enriched=false so transient failures remain retryable
+        return sanitizeAnimeArtworkFields(
+          {
+            ...sanitizedItem,
+            tmdb_id: tmdbId,
+            tmdb_season: tmdbSeason,
+            tmdb_type: tmdbType,
+            anime_format: tmdbType,
+            fribb_mapping: mapping,
+            logo_path,
+            anilist_raw: mergedRaw,
+            tmdb_enriched: false,
+          },
+          latestSeed
+        );
+      }
+
+      // Confirmed no-match in valid Fribb dataset:
+      // negatively cache anime logo lookup so Hero/cards never repeat unmapped lookups.
+      if (!tmdbId) {
+        markAnimeLogoUnavailable(sanitizedItem.id);
+      }
+
+      const enriched = sanitizeAnimeArtworkFields(
+        {
+          ...sanitizedItem,
           tmdb_id: tmdbId,
           tmdb_season: tmdbSeason,
           tmdb_type: tmdbType,
           anime_format: tmdbType,
           fribb_mapping: mapping,
-          poster_path: preserveAnilistPoster
-            ? item.anilist_poster_path || item.poster_path
-            : poster_path,
-          backdrop_path,
           logo_path,
           anilist_raw: mergedRaw,
-          tmdb_enriched: false,
-        };
-      }
+          tmdb_enriched: true,
+        },
+        latestSeed
+      );
 
-      // Confirmed no-match (valid Fribb dataset loaded + fallback search confirmed empty):
-      // negatively cache anime logo lookup so Hero/cards never repeat search/multi.
-      if (!tmdbId) {
-        markAnimeLogoUnavailable(item.id);
-      }
-
-      const enriched = {
-        ...item,
-        tmdb_id: tmdbId,
-        tmdb_season: tmdbSeason,
-        tmdb_type: tmdbType,
-        anime_format: tmdbType,
-        fribb_mapping: mapping,
-        poster_path: preserveAnilistPoster
-          ? item.anilist_poster_path || item.poster_path
-          : poster_path,
-        backdrop_path,
-        logo_path,
-        anilist_raw: mergedRaw,
-        tmdb_enriched: true,
-      };
-
-      if (!preserveAnilistPoster) {
-        setSeedItem('anime', item.id, enriched);
-      }
+      setSeedItem('anime', sanitizedItem.id, enriched);
 
       return enriched;
     } catch {
       return {
-        ...item,
+        ...sanitizedItem,
         tmdb_enriched: false,
       };
     }
@@ -899,7 +854,7 @@ export const enrichAnimeArtwork = async (
   tracked.promise = enrichmentPromise;
   inFlightAnimeEnrichment.set(dedupeKey, tracked);
   const unregisterCoordinator = registerInFlightAnimeEnrichment(
-    item.id,
+    sanitizedItem.id,
     enrichmentPromise,
     promoteTracked
   );
@@ -925,28 +880,31 @@ const normalizeAniListToTmdb = async (
     return buildBaseNormalizedAnime(media, options);
   }
 
-  // Check if we already fully normalized this anime with TMDB images and relations
+  // Check if we already fully normalized this anime with relations, ensuring artwork stays AniList-native
   const existing = getSeedItem('anime', media.id);
   if (existing && existing.anilist_raw?.relations) {
-    if (options.preserveAnilistPoster) {
-      const nativeCoverUrl = extractAnilistNativeCover(media);
-      const strictAnilistPoster = nativeCoverUrl || extractAnilistNativeCover(existing);
-      const normalizedCoverImage = media.coverImage
-        ? {
-            extraLarge: media.coverImage.extraLarge || null,
-            large: media.coverImage.large || null,
-            medium: media.coverImage.medium || null,
-            color: media.coverImage.color || null,
-          }
-        : null;
-      return {
+    const normalizedCoverImage = media.coverImage
+      ? {
+          extraLarge: media.coverImage.extraLarge || null,
+          large: media.coverImage.large || null,
+          medium: media.coverImage.medium || null,
+          color: media.coverImage.color || null,
+        }
+      : null;
+    const sanitizedExisting = sanitizeAnimeArtworkFields(
+      {
         ...existing,
         coverImage: normalizedCoverImage || existing.coverImage,
-        anilist_poster_path: strictAnilistPoster,
-        poster_path: strictAnilistPoster,
-      };
+      },
+      media
+    );
+    if (
+      existing.poster_path !== sanitizedExisting.poster_path ||
+      existing.backdrop_path !== sanitizedExisting.backdrop_path
+    ) {
+      setSeedItem('anime', media.id, sanitizedExisting);
     }
-    return existing;
+    return sanitizedExisting;
   }
 
   const base = buildBaseNormalizedAnime(media, options);
@@ -960,7 +918,6 @@ const normalizeAniListToTmdb = async (
   // If media carried full relations (e.g. fetchAnimeDetails) and seed lacked relations, persist the hydrated detail record
   if (
     enriched &&
-    !options.preserveAnilistPoster &&
     enriched.anilist_raw?.relations &&
     !existing?.anilist_raw?.relations
   ) {
@@ -1025,10 +982,17 @@ export const fetchAnimeDetails = async (id: number) => {
     return null;
   }
 
-  // Instant return if already cached in memory with relations
+  // Instant return if already cached in memory with relations (sanitized to AniList-native artwork)
   const cached = getSeedItem('anime', numericId);
   if (cached && cached.anilist_raw?.relations) {
-    return cached;
+    const sanitizedCached = sanitizeAnimeArtworkFields(cached);
+    if (
+      cached.poster_path !== sanitizedCached.poster_path ||
+      cached.backdrop_path !== sanitizedCached.backdrop_path
+    ) {
+      setSeedItem('anime', numericId, sanitizedCached);
+    }
+    return sanitizedCached;
   }
 
   try {
@@ -1041,7 +1005,7 @@ export const fetchAnimeDetails = async (id: number) => {
     });
   } catch (e) {
     console.error(`fetchAnimeDetails failed for ${numericId}:`, e);
-    return cached || null;
+    return cached ? sanitizeAnimeArtworkFields(cached) : null;
   }
 };
 

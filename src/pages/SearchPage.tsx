@@ -21,6 +21,11 @@ import {
   AnimeIcon
 } from '../components/MiyoroIcons';
 import { useTitleHoverPreview } from '../components/TitleHoverPreview';
+import {
+  getAnilistPortraitCandidates,
+  getPortraitImageCandidates,
+  resolveNextFallbackIndex,
+} from '../utils/artwork';
 
 type ActiveFilter = 'movies' | 'series' | 'anime' | '';
 
@@ -319,13 +324,21 @@ export default function SearchPage() {
 
     if (isAnime) {
       const anilistPosterUrl = resolveAnimeSearchPoster(item);
+      const additionalAnilistCovers = getAnilistPortraitCandidates(item);
+      const posterCandidates: string[] = [];
+      if (anilistPosterUrl) posterCandidates.push(anilistPosterUrl);
+      for (const candidate of additionalAnilistCovers) {
+        if (!posterCandidates.includes(candidate)) {
+          posterCandidates.push(candidate);
+        }
+      }
       const franchiseSeasons =
         typeof item?.franchiseGroup?.mainSeasonCount === 'number'
           ? item.franchiseGroup.mainSeasonCount
           : null;
       return {
-        posterUrl: anilistPosterUrl,
-        backupUrl: undefined,
+        posterUrl: posterCandidates[0] || null,
+        posterCandidates,
         title,
         rating,
         isAnime: true,
@@ -333,25 +346,14 @@ export default function SearchPage() {
       };
     }
 
-    const posterUrl = item.poster_path
-      ? item.poster_path.startsWith('http')
-        ? item.poster_path
-        : `${IMAGE_BASE_URL_W500}${item.poster_path}`
-      : item.backdrop_path
-      ? item.backdrop_path.startsWith('http')
-        ? item.backdrop_path
-        : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`
-      : null;
-
-    const backupUrl = item.backdrop_path
-      ? item.backdrop_path.startsWith('http')
-        ? item.backdrop_path
-        : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`
-      : undefined;
+    const posterCandidates = getPortraitImageCandidates(item, {
+      tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+      tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+    });
 
     return {
-      posterUrl,
-      backupUrl,
+      posterUrl: posterCandidates[0] || null,
+      posterCandidates,
       title,
       rating,
       isAnime: false,
@@ -571,7 +573,7 @@ function SearchPosterCard({
   index: number;
   details: {
     posterUrl: string | null;
-    backupUrl?: string;
+    posterCandidates: string[];
     title: string;
     rating: number | null;
     isAnime: boolean;
@@ -581,12 +583,15 @@ function SearchPosterCard({
 }) {
   const frameRef = useRef<HTMLDivElement>(null);
   const hoverPreview = useTitleHoverPreview(item, frameRef);
-  const { posterUrl, backupUrl, title, rating, isAnime, franchiseSeasons } = details;
-  const [imgFailed, setImgFailed] = useState(false);
+  const { posterUrl, posterCandidates, title, rating, isAnime, franchiseSeasons } = details;
+  const [fallbackIndex, setFallbackIndex] = useState<number | null>(0);
 
   useEffect(() => {
-    setImgFailed(false);
+    setFallbackIndex(0);
   }, [posterUrl]);
+
+  const activePosterUrl =
+    fallbackIndex !== null ? (posterCandidates[fallbackIndex] ?? null) : null;
 
   return (
     <div
@@ -609,19 +614,17 @@ function SearchPosterCard({
         }}
         className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/25 group-focus-visible:border-white/40 z-20 aspect-[2/3] w-full"
       >
-        {posterUrl && !imgFailed ? (
+        {activePosterUrl ? (
           <img
-            src={posterUrl}
+            src={activePosterUrl}
             alt={title}
             loading={index < 7 ? 'eager' : 'lazy'}
             decoding="async"
             className="w-full h-full object-cover transition-transform duration-300 ease-out"
-            onError={(e) => {
-              if (!isAnime && backupUrl && (e.currentTarget as HTMLImageElement).src !== backupUrl) {
-                (e.currentTarget as HTMLImageElement).src = backupUrl;
-              } else {
-                setImgFailed(true);
-              }
+            onError={() => {
+              setFallbackIndex((prev) =>
+                resolveNextFallbackIndex(prev, posterCandidates.length)
+              );
             }}
           />
         ) : (

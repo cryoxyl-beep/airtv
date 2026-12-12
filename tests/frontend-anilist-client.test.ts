@@ -312,10 +312,18 @@ describe('Phase 3B: All 8 Frontend AniList Operations & Transport Behavior', () 
       assert.equal(call.url.includes('query'), false);
     }
 
-    // Also verify TMDB enrichment routed through /api/tmdb/* (Stage 3A integration preserved)
+    // Also verify TMDB enrichment routed through /api/tmdb/* (ID + HD clear logo preserved, AniList artwork never overwritten)
     const tmdbCalls = capturedCalls.filter((c) => c.url.startsWith('/api/tmdb/'));
     assert.ok(tmdbCalls.length >= 1);
-    assert.equal(details.backdrop_path, '/tmdb-backdrop.jpg');
+    assert.equal(details.tmdb_id, 120089);
+    assert.equal(
+      details.backdrop_path,
+      'https://s4.anilist.co/file/anilistcdn/media/anime/banner/140960.jpg'
+    );
+    assert.equal(
+      details.poster_path,
+      'https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx140960.jpg'
+    );
     assert.equal(details.logo_path, 'https://image.tmdb.org/t/p/w500/tmdb-logo.png');
   });
 

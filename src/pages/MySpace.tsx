@@ -7,6 +7,11 @@ import { fetchAnimeDetails } from '../api/anilist';
 import { getAllWatchProgressItems } from '../utils/preferences';
 import EmptyState from '../components/MiyoroEmptyStates';
 import { LoadingButton } from '../components/MiyoroSpinner';
+import {
+  getLandscapeImageCandidates,
+  getPortraitImageCandidates,
+  resolveNextFallbackIndex,
+} from '../utils/artwork';
 
 interface WatchItem {
   key: string;
@@ -21,12 +26,16 @@ interface WatchItem {
   title?: string;
   poster?: string;
   backdrop?: string;
+  artworkCandidates?: string[];
 }
 
 export default function MySpace() {
   const { currentUser, activeAvatarSrc, signInWithGoogle, logout } = useAuth();
   const navigate = useNavigate();
   const [continueWatching, setContinueWatching] = useState<WatchItem[]>([]);
+  const [thumbnailFallbackIndex, setThumbnailFallbackIndex] = useState<
+    Record<string, number | null>
+  >({});
   const [libraryItems, setLibraryItems] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
   const [isSigningIn, setIsSigningIn] = useState(false);
@@ -46,19 +55,37 @@ export default function MySpace() {
             try {
               if (item.type === 'anime') {
                 const anime = await fetchAnimeDetails(parseInt(item.id, 10));
+                const landscapeCandidates = getLandscapeImageCandidates(anime, {
+                  type: 'anime',
+                });
+                const portraitCandidates = getPortraitImageCandidates(anime, {
+                  type: 'anime',
+                });
                 return {
                   ...item,
                   title: anime?.title || anime?.name || `Anime #${item.id}`,
-                  poster: anime?.poster_path || anime?.backdrop_path,
-                  backdrop: anime?.backdrop_path || anime?.poster_path,
+                  poster: portraitCandidates[0],
+                  backdrop: landscapeCandidates[0],
+                  artworkCandidates: landscapeCandidates,
                 };
               } else {
                 const details = await fetchDetails(parseInt(item.id, 10), item.type);
+                const landscapeCandidates = getLandscapeImageCandidates(details, {
+                  type: item.type,
+                  tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+                  tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+                });
+                const portraitCandidates = getPortraitImageCandidates(details, {
+                  type: item.type,
+                  tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+                  tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+                });
                 return {
                   ...item,
                   title: details?.title || details?.name || `${item.type.toUpperCase()} #${item.id}`,
-                  poster: details?.poster_path || details?.backdrop_path,
-                  backdrop: details?.backdrop_path || details?.poster_path,
+                  poster: portraitCandidates[0],
+                  backdrop: landscapeCandidates[0],
+                  artworkCandidates: landscapeCandidates,
                 };
               }
             } catch (e) {
@@ -200,12 +227,26 @@ export default function MySpace() {
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
               {continueWatching.map((item) => {
-                const imgUrl = item.backdrop || item.poster;
-                const fullImg = imgUrl
-                  ? imgUrl.startsWith('http')
-                    ? imgUrl
-                    : `${IMAGE_BASE_URL_W500}${imgUrl}`
-                  : null;
+                const candidates =
+                  item.artworkCandidates && item.artworkCandidates.length > 0
+                    ? item.artworkCandidates
+                    : getLandscapeImageCandidates(
+                        {
+                          source: item.type === 'anime' ? 'anilist' : 'tmdb',
+                          media_type: item.type,
+                          backdrop_path: item.backdrop,
+                          poster_path: item.poster,
+                        },
+                        {
+                          type: item.type,
+                          tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+                          tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+                        }
+                      );
+                const currentIdx =
+                  item.key in thumbnailFallbackIndex ? thumbnailFallbackIndex[item.key] : 0;
+                const fullImg =
+                  currentIdx !== null ? (candidates[currentIdx] ?? null) : null;
 
                 return (
                   <div
@@ -220,6 +261,15 @@ export default function MySpace() {
                           src={fullImg}
                           alt={item.title}
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                          onError={() => {
+                            setThumbnailFallbackIndex((prev) => ({
+                              ...prev,
+                              [item.key]: resolveNextFallbackIndex(
+                                item.key in prev ? prev[item.key] : 0,
+                                candidates.length
+                              ),
+                            }));
+                          }}
                         />
                       ) : (
                         <div className="w-full h-full flex items-center justify-center text-white/30">

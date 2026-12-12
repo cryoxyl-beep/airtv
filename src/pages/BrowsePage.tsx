@@ -9,6 +9,7 @@ import { MoviesIcon, TvIcon } from '../components/MiyoroIcons';
 import { ChevronDown } from 'lucide-react';
 import { logos } from '../assets/logos';
 import { useTitleHoverPreview } from '../components/TitleHoverPreview';
+import { getPortraitImageCandidates, resolveNextFallbackIndex } from '../utils/artwork';
 
 const platforms = {
   'netflix': { id: 8, name: 'Netflix', logo: logos.netflix, accentRgb: '229, 9, 20' },
@@ -306,25 +307,21 @@ export default function BrowsePage() {
 
 function GridCard({ item, index }: { item: any; index: number }) {
   const navigate = useNavigate();
-  const [imgFailed, setImgFailed] = useState(false);
+  const [fallbackIndex, setFallbackIndex] = useState<number | null>(0);
   const frameRef = useRef<HTMLDivElement>(null);
   const hoverPreview = useTitleHoverPreview(item, frameRef);
 
-  const posterUrl = item.poster_path
-    ? item.poster_path.startsWith('http')
-      ? item.poster_path
-      : `${IMAGE_BASE_URL_W500}${item.poster_path}`
-    : item.backdrop_path
-    ? item.backdrop_path.startsWith('http')
-      ? item.backdrop_path
-      : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`
-    : '';
+  const portraitCandidates = getPortraitImageCandidates(item, {
+    tmdbPosterBaseUrl: IMAGE_BASE_URL_W500,
+    tmdbBackdropBaseUrl: IMAGE_BASE_URL_W500,
+  });
 
-  const backupUrl = item.backdrop_path
-    ? item.backdrop_path.startsWith('http')
-      ? item.backdrop_path
-      : `${IMAGE_BASE_URL_W500}${item.backdrop_path}`
-    : undefined;
+  useEffect(() => {
+    setFallbackIndex(0);
+  }, [item?.id, item?.source]);
+
+  const activePosterUrl =
+    fallbackIndex !== null ? (portraitCandidates[fallbackIndex] ?? null) : null;
 
   const title = item.title || item.name || item.original_title || item.original_name || 'Untitled';
   const rawRating = item.vote_average
@@ -366,21 +363,19 @@ function GridCard({ item, index }: { item: any; index: number }) {
         }}
         className="relative rounded-xl overflow-hidden bg-[#141414] border border-white/10 shadow-[0_4px_15px_rgba(0,0,0,0.5),0_0_20px_rgba(255,255,255,0.06)] group-hover:border-white/25 group-focus-visible:border-white/40 z-20 aspect-[2/3] w-full"
       >
-        {!imgFailed && posterUrl ? (
+        {activePosterUrl ? (
           <img
-            src={posterUrl}
+            src={activePosterUrl}
             alt={title}
             loading={index < 7 ? 'eager' : 'lazy'}
             decoding="async"
             referrerPolicy="no-referrer"
             draggable={false}
             className="w-full h-full object-cover transition-transform duration-300 ease-out"
-            onError={(e) => {
-              if (backupUrl && (e.currentTarget as HTMLImageElement).src !== backupUrl) {
-                (e.currentTarget as HTMLImageElement).src = backupUrl;
-              } else {
-                setImgFailed(true);
-              }
+            onError={() => {
+              setFallbackIndex((prev) =>
+                resolveNextFallbackIndex(prev, portraitCandidates.length)
+              );
             }}
           />
         ) : (
