@@ -12,13 +12,6 @@ import { useScrollRestoration } from './hooks/useScrollRestoration';
 import Sidebar from './components/Sidebar';
 import { TitleHoverPreviewPortal } from './components/TitleHoverPreview';
 import { AuthProvider } from './contexts/AuthContext';
-import {
-  MiyoroRebuildBanner,
-  MiyoroRebuildModal,
-  hasDismissedRebuildPopup,
-  markRebuildPopupDismissed,
-  shouldAutoShowRebuildPopup,
-} from './components/MiyoroRebuildAnnouncement';
 
 function GlobalShortcuts() {
   React.useEffect(() => {
@@ -88,36 +81,8 @@ function AppLayout({ children }: { children: React.ReactNode }) {
 
   const isSplashActive = location.pathname === '/home' && !isHomeRevealShown();
 
-  const [popupDismissed, setPopupDismissed] = React.useState<boolean>(() =>
-    hasDismissedRebuildPopup()
-  );
-  const [manualPopupOpen, setManualPopupOpen] = React.useState(false);
-
-  const isAutoPopupOpen = shouldAutoShowRebuildPopup({
-    pathname: location.pathname,
-    isSplashActive,
-    dismissed: popupDismissed,
-  });
-  const isRebuildModalOpen = manualPopupOpen || isAutoPopupOpen;
-
-  const handleCloseRebuildModal = React.useCallback(() => {
-    markRebuildPopupDismissed();
-    setPopupDismissed(true);
-    setManualPopupOpen(false);
-  }, []);
-
   return (
     <div className="min-h-screen bg-black text-white flex flex-col relative overflow-x-hidden">
-      {!isSplashActive && (
-        <MiyoroRebuildBanner
-          hasSidebarOffset={!isImmersive}
-          onOpenDetails={() => setManualPopupOpen(true)}
-        />
-      )}
-      <MiyoroRebuildModal
-        isOpen={isRebuildModalOpen}
-        onClose={handleCloseRebuildModal}
-      />
       <Sidebar hiddenBySplash={isSplashActive} />
       <TitleHoverPreviewPortal />
       <div

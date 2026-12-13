@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useId, useRef } from 'react';
 import { Play, Info } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { IMAGE_BASE_URL, fetchTrailer, resolveLogo, getCachedLogo, isAnimeEnrichmentInFlight } from '../api/tmdb';
@@ -32,6 +32,164 @@ export interface HeroTrailerIdentity {
   source: string;
   mediaType: 'movie' | 'tv' | 'anime';
 }
+
+export type HeroTrailerPlayerState =
+  | 'idle'
+  | 'loading'
+  | 'playing'
+  | 'paused'
+  | 'ended'
+  | 'error'
+  | 'recovering';
+
+export const YOUTUBE_PLAYER_STATE = {
+  UNSTARTED: -1,
+  ENDED: 0,
+  PLAYING: 1,
+  PAUSED: 2,
+  BUFFERING: 3,
+  CUED: 5,
+} as const;
+
+export const HERO_TRAILER_MAX_RECOVERY_ATTEMPTS = 1;
+export const HERO_TRAILER_RECOVERY_TIMEOUT_MS = 2800;
+
+const TRUSTED_YOUTUBE_ORIGINS = new Set([
+  'https://www.youtube.com',
+  'https://youtube.com',
+  'https://www.youtube-nocookie.com',
+]);
+
+export const isTrustedYoutubeOrigin = (origin: string | null | undefined): boolean => {
+  if (typeof origin !== 'string' || !origin) return false;
+  return TRUSTED_YOUTUBE_ORIGINS.has(origin);
+};
+
+export const parseYoutubeMessageData = (
+  rawData: unknown
+): { event?: string; info?: any; id?: string | number } | null => {
+  if (!rawData) return null;
+  if (typeof rawData === 'object') {
+    return rawData as { event?: string; info?: any; id?: string | number };
+  }
+  if (typeof rawData === 'string') {
+    const trimmed = rawData.trim();
+    if (!trimmed || trimmed[0] !== '{') return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+};
+
+/**
+ * Extracts a YouTube player state code or fatal error code from a YouTube iframe postMessage payload.
+ */
+export const extractYoutubePlayerSignal = (
+  rawData: unknown
+): { type: 'state'; state: number } | { type: 'error'; code: number } | { type: 'ready' } | null => {
+  const data = parseYoutubeMessageData(rawData);
+  if (!data) return null;
+
+  if (data.event === 'onError' && typeof data.info === 'number') {
+    return { type: 'error', code: data.info };
+  }
+  if (data.event === 'onStateChange' && typeof data.info === 'number') {
+    return { type: 'state', state: data.info };
+  }
+  if (data.event === 'onReady') {
+    return { type: 'ready' };
+  }
+  if (data.event === 'infoDelivery' && data.info && typeof data.info === 'object') {
+    if (typeof data.info.errorCode === 'number') {
+      return { type: 'error', code: data.info.errorCode };
+    }
+    if (typeof data.info.playerState === 'number') {
+      return { type: 'state', state: data.info.playerState };
+    }
+  }
+  return null;
+};
+
+/**
+ * Maps a YouTube IFrame API playerState code to Hero's internal player state.
+ */
+export const resolveYoutubeStateTransition = (
+  currentState: HeroTrailerPlayerState,
+  ytStateCode: number
+): HeroTrailerPlayerState => {
+  switch (ytStateCode) {
+    case YOUTUBE_PLAYER_STATE.PLAYING:
+      return 'playing';
+    case YOUTUBE_PLAYER_STATE.PAUSED:
+      return 'paused';
+    case YOUTUBE_PLAYER_STATE.ENDED:
+      return 'ended';
+    case YOUTUBE_PLAYER_STATE.BUFFERING:
+    case YOUTUBE_PLAYER_STATE.UNSTARTED:
+      return currentState === 'error' ? 'error' : 'loading';
+    case YOUTUBE_PLAYER_STATE.CUED:
+      return currentState === 'error' ? 'error' : 'paused';
+    default:
+      return currentState;
+  }
+};
+
+/**
+ * Returns true ONLY when the Hero is active, visible in the viewport, in a visible browser tab,
+ * and has a valid trailer key.
+ */
+export const shouldHeroPlayTrailer = (params: {
+  isActive: boolean;
+  isDocumentVisible: boolean;
+  isInViewport: boolean;
+  trailerKey: string | null;
+}): boolean => {
+  return Boolean(
+    params.isActive &&
+      params.isDocumentVisible &&
+      params.isInViewport &&
+      typeof params.trailerKey === 'string' &&
+      params.trailerKey.trim().length > 0
+  );
+};
+
+/**
+ * Returns true ONLY when YouTube has confirmed active PLAYING state and playback is currently eligible.
+ * Static backdrop remains visible in all other states (loading, paused, ended, error, recovering, hidden).
+ */
+export const isHeroTrailerVisible = (params: {
+  trailerKey: string | null;
+  playerState: HeroTrailerPlayerState;
+  isPlaybackEligible: boolean;
+}): boolean => {
+  return Boolean(
+    params.trailerKey &&
+      params.isPlaybackEligible &&
+      params.playerState === 'playing'
+  );
+};
+
+/**
+ * Determines whether the 30-second Hero slide auto-advance timer should run.
+ * Pauses automatically when inactive, scrolled out of view, or in a background tab.
+ */
+export const shouldHeroAdvanceCarousel = (params: {
+  isActive: boolean;
+  isDocumentVisible: boolean;
+  isInViewport: boolean;
+  itemCount: number;
+}): boolean => {
+  return Boolean(
+    params.isActive &&
+      params.isDocumentVisible &&
+      params.isInViewport &&
+      params.itemCount > 1
+  );
+};
 
 /**
  * Extracts the stable primitive identity required to fetch/select a hero slide's trailer.
@@ -96,7 +254,7 @@ export const resolveHeroTrailerTransition = (
 
 /**
  * Returns true only when an active Hero tab has a valid trailer candidate, preventing
- * premature 8-second fallback timers or YouTube listeners while trailerKey is null.
+ * unnecessary YouTube listeners while trailerKey is null.
  */
 export const shouldRunHeroTrailerLifecycle = (
   trailerKey: string | null,
@@ -105,7 +263,51 @@ export const shouldRunHeroTrailerLifecycle = (
   return Boolean(isActive && typeof trailerKey === 'string' && trailerKey.trim().length > 0);
 };
 
+const postYoutubeCommand = (
+  iframe: HTMLIFrameElement | null,
+  func: string,
+  args: unknown[] = []
+): boolean => {
+  const targetWindow = iframe?.contentWindow;
+  if (!targetWindow) return false;
+  try {
+    targetWindow.postMessage(
+      JSON.stringify({ event: 'command', func, args }),
+      'https://www.youtube.com'
+    );
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const sendYoutubeListeningHandshake = (
+  iframe: HTMLIFrameElement | null,
+  playerId: string
+): boolean => {
+  const targetWindow = iframe?.contentWindow;
+  if (!targetWindow) return false;
+  try {
+    targetWindow.postMessage(
+      JSON.stringify({ event: 'listening', id: playerId, channel: 'widget' }),
+      'https://www.youtube.com'
+    );
+    postYoutubeCommand(iframe, 'addEventListener', ['onReady']);
+    postYoutubeCommand(iframe, 'addEventListener', ['onStateChange']);
+    postYoutubeCommand(iframe, 'addEventListener', ['onError']);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export default function Hero({ items, isActive = true }: HeroProps) {
+  const reactInstanceId = useId();
+  const playerElementId = useMemo(
+    () => `hero-trailer-player-${reactInstanceId.replace(/[^a-zA-Z0-9_-]/g, '')}`,
+    [reactInstanceId]
+  );
+
   const itemsSignature = useMemo(() => getHeroItemsSignature(items), [items]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [prevSignature, setPrevSignature] = useState(itemsSignature);
@@ -124,8 +326,13 @@ export default function Hero({ items, isActive = true }: HeroProps) {
   }
 
   const [trailerKey, setTrailerKey] = useState<string | null>(null);
-  const [canShowTrailer, setCanShowTrailer] = useState(false);
+  const [playerState, setPlayerState] = useState<HeroTrailerPlayerState>('idle');
+  const [recoveryNonce, setRecoveryNonce] = useState(0);
   const [asyncLogoUrl, setAsyncLogoUrl] = useState<string | null>(null);
+  const [isDocumentVisible, setIsDocumentVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
+  );
+  const [isInViewport, setIsInViewport] = useState<boolean>(true);
 
   const safeIndex = items && items.length > 0 ? activeIndex % items.length : 0;
   const rawActiveItem = items && items[safeIndex] ? items[safeIndex] : null;
@@ -153,7 +360,60 @@ export default function Hero({ items, isActive = true }: HeroProps) {
     return initial;
   });
   const navigate = useNavigate();
-  const iframeRef = React.useRef<HTMLIFrameElement>(null);
+  const heroContainerRef = useRef<HTMLDivElement>(null);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const recoveryAttemptsRef = useRef(0);
+  const hasPlayedOnceRef = useRef(false);
+  const playerStateRef = useRef<HeroTrailerPlayerState>('idle');
+  playerStateRef.current = playerState;
+  const isPlaybackEligibleRef = useRef(false);
+  const recoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearRecoveryTimer = useCallback(() => {
+    if (recoveryTimerRef.current !== null) {
+      clearTimeout(recoveryTimerRef.current);
+      recoveryTimerRef.current = null;
+    }
+  }, []);
+
+  // Track browser tab visibility
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const handleVisibilityChange = () => {
+      setIsDocumentVisible(document.visibilityState !== 'hidden');
+    };
+    handleVisibilityChange();
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
+  // Track whether the Hero container is visible in the viewport
+  useEffect(() => {
+    if (!isActive) {
+      return;
+    }
+    const node = heroContainerRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      setIsInViewport(true);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+        setIsInViewport(entry.isIntersecting && entry.intersectionRatio > 0.05);
+      },
+      { threshold: [0, 0.05, 0.2] }
+    );
+
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+    };
+  }, [isActive, itemsSignature]);
 
   // Track which hero slides have been activated so inactive slides never download backdrops upfront
   useEffect(() => {
@@ -227,24 +487,23 @@ export default function Hero({ items, isActive = true }: HeroProps) {
     };
   }, [activeItem, safeIndex, activeSlideKey, enrichedSlides]);
 
-  useEffect(() => {
-    if (!document.getElementById('youtube-iframe-api')) {
-      const tag = document.createElement('script');
-      tag.id = 'youtube-iframe-api';
-      tag.src = 'https://www.youtube.com/iframe_api';
-      document.body.appendChild(tag);
-    }
-  }, []);
+  const canRotateCarousel = shouldHeroAdvanceCarousel({
+    isActive,
+    isDocumentVisible,
+    isInViewport,
+    itemCount: items?.length || 0,
+  });
 
+  // Pause carousel auto-rotation when tab is hidden, scrolled off-screen, or Hero is inactive
   useEffect(() => {
-    if (!isActive || !items || items.length === 0) return;
+    if (!canRotateCarousel) return;
     const timer = setInterval(() => {
       setActiveIndex((current) => (current + 1) % items.length);
     }, 30000);
     return () => clearInterval(timer);
-  }, [itemsSignature, items?.length, isActive]);
+  }, [canRotateCarousel, itemsSignature, items?.length]);
 
-  const activeItemRef = React.useRef<any>(activeItem);
+  const activeItemRef = useRef<any>(activeItem);
   activeItemRef.current = activeItem;
 
   // Reset async logo state only when switching to a genuinely different slide
@@ -253,8 +512,6 @@ export default function Hero({ items, isActive = true }: HeroProps) {
   }, [activeSlideKey]);
 
   // Logo resolution runs independently of trailer initialization so enriched metadata never resets trailers.
-  // For AniList hero items, shouldResolveHeroLogo prevents duplicate search/multi calls while
-  // anime enrichment is pending/in-flight or confirmed unmapped, while TMDB items resolve immediately.
   const activeItemTmdbId = activeItem?.tmdb_id ?? null;
   const activeItemEnriched = Boolean(activeItem?.tmdb_enriched);
   const canResolveHeroLogo = shouldResolveHeroLogo(activeItem);
@@ -275,8 +532,8 @@ export default function Hero({ items, isActive = true }: HeroProps) {
     };
   }, [activeSlideKey, activeItemTmdbId, activeItemEnriched, syncLogo, canResolveHeroLogo]);
 
-  // Trailer lifecycle depends strictly on stable active-item identity + active tab flag,
-  // never on the outer items array reference or progressive metadata enrichment updates.
+  // Trailer lifecycle depends strictly on stable active-item identity, never on outer items array
+  // reference or progressive metadata enrichment updates.
   const trailerIdentity = getHeroTrailerIdentity(activeItem);
   const trailerItemId = trailerIdentity.id;
   const trailerItemSource = trailerIdentity.source;
@@ -288,24 +545,40 @@ export default function Hero({ items, isActive = true }: HeroProps) {
       ? activeItem.trailer.trim()
       : null;
 
-  // Effect 1: Slide identity reset & initial trailer fetch (only on genuine slide change or tab toggle)
-  useEffect(() => {
-    let isCurrent = true;
+  const lastFetchedTrailerSlideRef = useRef<string>('');
+  const currentTrailerSlideSignature =
+    trailerItemId !== null
+      ? `${trailerItemSource}:${trailerItemMediaType}:${trailerItemId}`
+      : '';
 
-    // Clean up previous trailer state when switching slides or deactivating tab
-    setTrailerKey(null);
-    setCanShowTrailer(false);
+  // Effect 1: Reset trailer ONLY on genuine slide identity change; fetch trailer once when active
+  useEffect(() => {
+    if (lastFetchedTrailerSlideRef.current !== currentTrailerSlideSignature) {
+      clearRecoveryTimer();
+      recoveryAttemptsRef.current = 0;
+      hasPlayedOnceRef.current = false;
+      setRecoveryNonce(0);
+      setTrailerKey(null);
+      setPlayerState('idle');
+      lastFetchedTrailerSlideRef.current = '';
+    }
 
     if (trailerItemId === null || !isActive) {
-      return () => {
-        isCurrent = false;
-      };
+      return;
     }
+
+    if (lastFetchedTrailerSlideRef.current === currentTrailerSlideSignature) {
+      return;
+    }
+
+    let isCurrent = true;
+    lastFetchedTrailerSlideRef.current = currentTrailerSlideSignature;
 
     if (trailerItemSource === 'anilist') {
       const initialTrailer = activeItemRef.current?.trailer;
       if (typeof initialTrailer === 'string' && initialTrailer.trim().length > 0) {
         setTrailerKey(initialTrailer.trim());
+        setPlayerState('loading');
       }
       return () => {
         isCurrent = false;
@@ -315,27 +588,53 @@ export default function Hero({ items, isActive = true }: HeroProps) {
     const numericTmdbId = Number(trailerItemId);
     const tmdbTrailerMediaType: 'movie' | 'tv' = trailerItemMediaType === 'tv' ? 'tv' : 'movie';
     if (Number.isFinite(numericTmdbId)) {
-      fetchTrailer(numericTmdbId, tmdbTrailerMediaType).then((key) => {
-        if (isCurrent && key) {
-          setTrailerKey(key);
-        }
-      });
+      fetchTrailer(numericTmdbId, tmdbTrailerMediaType)
+        .then((key) => {
+          if (isCurrent && key) {
+            setTrailerKey(key);
+            setPlayerState('loading');
+          }
+        })
+        .catch(() => {
+          // Keep static backdrop visible on trailer lookup failure
+        });
     }
 
     return () => {
       isCurrent = false;
     };
-  }, [trailerItemId, trailerItemSource, trailerItemMediaType, isActive]);
+  }, [
+    currentTrailerSlideSignature,
+    trailerItemId,
+    trailerItemSource,
+    trailerItemMediaType,
+    isActive,
+    clearRecoveryTimer,
+  ]);
 
   // Effect 2: Non-destructive AniList trailer population when enrichment supplies a trailer later.
-  // Never tears down an existing active trailer iframe or resets an already-running fallback timer.
+  // Never tears down an existing active trailer iframe.
   useEffect(() => {
     if (!isActive || trailerItemSource !== 'anilist' || !activeAnilistTrailer) return;
-    setTrailerKey((prev) => resolveHeroTrailerTransition(prev, activeAnilistTrailer));
+    setTrailerKey((prev) => {
+      const next = resolveHeroTrailerTransition(prev, activeAnilistTrailer);
+      if (next && next !== prev) {
+        setPlayerState('loading');
+      }
+      return next;
+    });
   }, [trailerItemId, trailerItemSource, activeAnilistTrailer, isActive]);
 
-  // Effect 3: Active iframe YouTube listener, 8-second fallback reveal timer, and teardown.
-  // Only runs when a valid trailerKey exists on an active Hero tab.
+  const isPlaybackEligible = shouldHeroPlayTrailer({
+    isActive,
+    isDocumentVisible,
+    isInViewport,
+    trailerKey,
+  });
+  isPlaybackEligibleRef.current = isPlaybackEligible;
+
+  // Effect 3: Instance-scoped YouTube postMessage listener (StrictMode-safe, zero about:blank mutation,
+  // zero global YT.Player DOM destruction, zero blind reveal timer).
   useEffect(() => {
     if (!shouldRunHeroTrailerLifecycle(trailerKey, isActive)) {
       return;
@@ -343,74 +642,145 @@ export default function Hero({ items, isActive = true }: HeroProps) {
 
     let isCurrent = true;
 
-    // Listen for YouTube postMessage API to know exactly when it starts playing
     const handleMessage = (event: MessageEvent) => {
-      try {
-        const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
-        if (data && data.event === 'onStateChange' && data.info === 1) {
-          if (isCurrent) setCanShowTrailer(true);
+      if (!isCurrent) return;
+      if (!isTrustedYoutubeOrigin(event.origin)) return;
+
+      const iframeWin = iframeRef.current?.contentWindow;
+      if (iframeWin && event.source && event.source !== iframeWin) {
+        return;
+      }
+
+      const signal = extractYoutubePlayerSignal(event.data);
+      if (!signal) return;
+
+      if (signal.type === 'ready') {
+        postYoutubeCommand(iframeRef.current, 'unloadModule', ['captions']);
+        postYoutubeCommand(iframeRef.current, 'mute');
+        if (isPlaybackEligibleRef.current) {
+          postYoutubeCommand(iframeRef.current, 'playVideo');
+        } else {
+          postYoutubeCommand(iframeRef.current, 'pauseVideo');
         }
-      } catch (e) {
-        // ignore parse errors from other extensions/scripts
+        return;
+      }
+
+      if (signal.type === 'error') {
+        clearRecoveryTimer();
+        setPlayerState('error');
+        return;
+      }
+
+      if (signal.type === 'state') {
+        if (signal.state === YOUTUBE_PLAYER_STATE.PLAYING) {
+          clearRecoveryTimer();
+          hasPlayedOnceRef.current = true;
+          postYoutubeCommand(iframeRef.current, 'unloadModule', ['captions']);
+          if (!isPlaybackEligibleRef.current) {
+            postYoutubeCommand(iframeRef.current, 'pauseVideo');
+            setPlayerState('paused');
+            return;
+          }
+          setPlayerState('playing');
+          return;
+        }
+
+        if (signal.state === YOUTUBE_PLAYER_STATE.ENDED) {
+          clearRecoveryTimer();
+          if (isPlaybackEligibleRef.current) {
+            postYoutubeCommand(iframeRef.current, 'playVideo');
+          }
+          setPlayerState('ended');
+          return;
+        }
+
+        setPlayerState((prev) => resolveYoutubeStateTransition(prev, signal.state));
       }
     };
+
     window.addEventListener('message', handleMessage);
 
-    // Fallback: if we never get the playing event, reveal after 8 seconds anyway
-    const timer = setTimeout(() => {
-      if (isCurrent) setCanShowTrailer(true);
-    }, 8000);
+    // Re-establish listening handshake if iframe already mounted (safe under React StrictMode)
+    if (iframeRef.current?.contentWindow) {
+      sendYoutubeListeningHandshake(iframeRef.current, playerElementId);
+    }
 
     return () => {
       isCurrent = false;
-      clearTimeout(timer);
+      clearRecoveryTimer();
       window.removeEventListener('message', handleMessage);
-      if (iframeRef.current && iframeRef.current.contentWindow) {
-        iframeRef.current.contentWindow.postMessage(
-          JSON.stringify({ event: 'command', func: 'pauseVideo', args: [] }),
-          '*'
-        );
-        iframeRef.current.src = 'about:blank';
-      }
+      // Pause playback politely without destructive about:blank navigation or DOM teardown
+      postYoutubeCommand(iframeRef.current, 'pauseVideo');
     };
-  }, [trailerKey, isActive]);
+  }, [trailerKey, isActive, playerElementId, recoveryNonce, clearRecoveryTimer]);
 
+  // Effect 4: Visibility & viewport pause/resume lifecycle with single bounded recovery remount
   useEffect(() => {
     if (!trailerKey) return;
-    let playerInitTimer: ReturnType<typeof setTimeout>;
-    let player: any = null;
-    
-    const initPlayer = () => {
-      const yt = (window as any).YT;
-      if (yt && yt.Player) {
-        player = new yt.Player('hero-trailer-player', {
-          events: {
-            onReady: (event: any) => {
-              event.target.unloadModule('captions');
-            },
-            onApiChange: (event: any) => {
-              event.target.unloadModule('captions');
-            }
-          }
-        });
-      } else {
-        playerInitTimer = setTimeout(initPlayer, 100);
+
+    if (!isPlaybackEligible) {
+      clearRecoveryTimer();
+      postYoutubeCommand(iframeRef.current, 'pauseVideo');
+      setPlayerState((prev) => (prev === 'error' || prev === 'idle' ? prev : 'paused'));
+      return;
+    }
+
+    if (playerStateRef.current === 'error') {
+      return;
+    }
+
+    if (playerStateRef.current === 'playing') {
+      return;
+    }
+
+    // Attempt graceful resume without reloading the iframe
+    sendYoutubeListeningHandshake(iframeRef.current, playerElementId);
+    postYoutubeCommand(iframeRef.current, 'mute');
+    postYoutubeCommand(iframeRef.current, 'playVideo');
+
+    // Bounded recovery watchdog: if player does not confirm PLAYING after becoming visible again,
+    // remount the iframe ONCE with a new recovery key while keeping static backdrop visible.
+    clearRecoveryTimer();
+    recoveryTimerRef.current = setTimeout(() => {
+      recoveryTimerRef.current = null;
+      if (!isPlaybackEligibleRef.current) return;
+      if (playerStateRef.current === 'playing' || playerStateRef.current === 'error') return;
+
+      if (recoveryAttemptsRef.current < HERO_TRAILER_MAX_RECOVERY_ATTEMPTS) {
+        recoveryAttemptsRef.current += 1;
+        setPlayerState('recovering');
+        setRecoveryNonce((n) => n + 1);
       }
-    };
-    
-    initPlayer();
+    }, HERO_TRAILER_RECOVERY_TIMEOUT_MS);
 
     return () => {
-      clearTimeout(playerInitTimer);
-      if (player && typeof player.destroy === "function") {
-        player.destroy();
-      }
+      clearRecoveryTimer();
     };
-  }, [trailerKey]);
+  }, [trailerKey, isPlaybackEligible, playerElementId, recoveryNonce, clearRecoveryTimer]);
+
+  const handleTrailerIframeLoad = useCallback(() => {
+    if (!trailerKey) return;
+    sendYoutubeListeningHandshake(iframeRef.current, playerElementId);
+    postYoutubeCommand(iframeRef.current, 'mute');
+    if (isPlaybackEligibleRef.current) {
+      postYoutubeCommand(iframeRef.current, 'playVideo');
+    } else {
+      postYoutubeCommand(iframeRef.current, 'pauseVideo');
+    }
+  }, [trailerKey, playerElementId]);
+
+  const handleTrailerIframeError = useCallback(() => {
+    clearRecoveryTimer();
+    setPlayerState('error');
+  }, [clearRecoveryTimer]);
 
   if (!items || items.length === 0 || !activeItem) return <HeroSkeleton />;
 
-  const isTrailerVisible = canShowTrailer && trailerKey !== null;
+  const isTrailerVisible = isHeroTrailerVisible({
+    trailerKey,
+    playerState,
+    isPlaybackEligible,
+  });
 
   // Extract clean metadata
   const getMetadata = (item: any): string[] => {
@@ -552,6 +922,7 @@ export default function Hero({ items, isActive = true }: HeroProps) {
 
       {/* Inset Rounded Hero Container */}
       <div
+        ref={heroContainerRef}
         className="relative z-10 w-full h-[70vh] sm:h-[76vh] md:h-[80vh] min-h-[520px] md:min-h-[600px] max-h-[840px] rounded-[18px] sm:rounded-[22px] md:rounded-[24px] overflow-hidden bg-[#0a0a0a] border border-white/10 transition-shadow duration-1000 ease-in-out isolate [transform:translateZ(0)] flex flex-col justify-end p-6 sm:p-10 md:p-12 lg:p-14"
         style={{
           boxShadow: `0 20px 60px rgba(0, 0, 0, 0.85), 0 -10px 72px -12px rgba(${activeAmbientColor.cssRgb}, 0.34), 0 0 110px -20px rgba(${activeAmbientColor.cssRgb}, 0.22)`,
@@ -560,16 +931,19 @@ export default function Hero({ items, isActive = true }: HeroProps) {
         
         {/* Layer 0: YouTube Player (Strictly clipped inside rounded hero container) */}
         <div className="absolute inset-0 w-full h-full z-0 pointer-events-none overflow-hidden rounded-[inherit] bg-black">
-          {trailerKey && (
+          {trailerKey && playerState !== 'error' && (
             <div className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-[45%] w-[100vw] h-[56.25vw] min-h-[100vh] min-w-[177.77vh] scale-[1.12] pointer-events-none transition-opacity duration-700 ease-in-out will-change-opacity ${isTrailerVisible ? 'opacity-100' : 'opacity-0'}`}>
               <iframe
                 ref={iframeRef}
-                id="hero-trailer-player"
-                key={trailerKey}
-                src={`https://www.youtube.com/embed/${trailerKey}?autoplay=1&mute=1&loop=1&playlist=${trailerKey}&controls=0&disablekb=1&fs=0&modestbranding=1&rel=0&iv_load_policy=3&playsinline=1&enablejsapi=1&origin=${window.location.origin}&cc_load_policy=0`}
+                id={playerElementId}
+                key={`${trailerKey}-${recoveryNonce}`}
+                src={`https://www.youtube.com/embed/${trailerKey}?autoplay=1&mute=1&loop=1&playlist=${trailerKey}&controls=0&disablekb=1&fs=0&modestbranding=1&rel=0&iv_load_policy=3&playsinline=1&enablejsapi=1&widgetid=1&origin=${encodeURIComponent(typeof window !== 'undefined' ? window.location.origin : '')}&cc_load_policy=0`}
+                title={`${activeTitle || 'Featured'} trailer`}
                 className="w-full h-full pointer-events-none object-cover"
                 allow="autoplay; encrypted-media"
                 tabIndex={-1}
+                onLoad={handleTrailerIframeLoad}
+                onError={handleTrailerIframeError}
               />
             </div>
           )}
@@ -722,7 +1096,10 @@ export default function Hero({ items, isActive = true }: HeroProps) {
           <div
             key={safeIndex}
             className="h-full bg-white w-full animate-progress"
-            style={{ animationDuration: '30s' }}
+            style={{
+              animationDuration: '30s',
+              animationPlayState: canRotateCarousel ? 'running' : 'paused',
+            }}
           />
         </div>
       </div>
